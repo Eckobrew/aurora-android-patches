@@ -135,14 +135,15 @@ void bp_scissor(u8, u32) noexcept {
   const u32 scis1 = g_gxState.bpRegCache[0x21];
 
   const u32 boxOffset = g_gxState.bpRegCache[0x59];
-  // The box offset fields are signed 9-bit values and also halved, like the viewport registers. Sign extend.
-  const s32 offsX = static_cast<s32>(reg_get(boxOffset, 10, 0)) << 23 >> 22;
-  const s32 offsY = static_cast<s32>(reg_get(boxOffset, 10, 10)) << 23 >> 22;
+  // Hardware semantics: the SDK writes (offset + 342) / 2 into each 10-bit field, and the box is
+  // shifted back by twice the field (which also removes the +342 bias of the box coordinates).
+  const s32 offsX = static_cast<s32>(reg_get(boxOffset, 10, 0)) * 2;
+  const s32 offsY = static_cast<s32>(reg_get(boxOffset, 10, 10)) * 2;
 
-  const s32 tp = static_cast<s32>(reg_get(scis0, 11, 0)) + offsY;
-  const s32 lf = static_cast<s32>(reg_get(scis0, 11, 12)) + offsX;
-  const s32 bm = static_cast<s32>(reg_get(scis1, 11, 0)) + offsY;
-  const s32 rt = static_cast<s32>(reg_get(scis1, 11, 12)) + offsX;
+  const s32 tp = static_cast<s32>(reg_get(scis0, 11, 0)) - offsY;
+  const s32 lf = static_cast<s32>(reg_get(scis0, 11, 12)) - offsX;
+  const s32 bm = static_cast<s32>(reg_get(scis1, 11, 0)) - offsY;
+  const s32 rt = static_cast<s32>(reg_get(scis1, 11, 12)) - offsX;
   const s32 wd = std::max(rt - lf + 1, 0);
   const s32 ht = std::max(bm - tp + 1, 0);
   set_logical_scissor({lf, tp, wd, ht});
@@ -908,8 +909,8 @@ void xf_load_viewport(const u8* data) noexcept {
   f32 width = sx * 2.0f;
   f32 height = -sy * 2.0f;
   set_logical_viewport({
-      .left = ox - 340.0f - width / 2.0f,
-      .top = oy - 340.0f - height / 2.0f,
+      .left = ox - 342.0f - width / 2.0f,  // the hardware origin bias (the SDK writes 342 +)
+      .top = oy - 342.0f - height / 2.0f,
       .width = width,
       .height = height,
       .znear = (oz - sz) / 1.6777215e7f,
@@ -926,6 +927,7 @@ void xf_load_projection(const u8* data) noexcept {
   f32 p4 = read_bits<f32>(data + 16);
   f32 p5 = read_bits<f32>(data + 20);
   u32 projType = read_bits<u32>(data + 24);
+  const bool typeChanged = g_gxState.projType != static_cast<GXProjectionType>(projType);
   g_gxState.projType = static_cast<GXProjectionType>(projType);
   auto& proj = g_gxState.proj;
   proj = {};
@@ -943,6 +945,9 @@ void xf_load_projection(const u8* data) noexcept {
     proj.m3[2] = -1.0f;
   }
   g_gxState.dirty |= DirtyUniform;
+  if (typeChanged) {
+    remap_viewport();  // widescreen placement depends on the projection type
+  }
 }
 
 // Compare raw bits instead of floats

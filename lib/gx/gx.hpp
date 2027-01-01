@@ -401,6 +401,11 @@ struct GXState {
   gfx::Viewport logicalViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
   gfx::Viewport renderViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
   gfx::ClipRect logicalScissor{0, 0, 640, 480};
+  // Widescreen (AuroraSetWidescreen): whether the current commands draw to the screen (1) or into a
+  // texture (0), and where the current draws go (GXAuroraWide2D: 2D at an anchor, stretched,
+  // covering the screen, or 3D placed by its viewport).
+  u8 wideSegment = 1;
+  u8 wide2D = GX_AURORA_WIDE_3D;
   gfx::ClipRect renderScissor{0, 0, 640, 480};
 
   // EFB copy state
@@ -448,6 +453,16 @@ void evict_tlut_object(u32 tlutObjId) noexcept;
 Vec2<uint32_t> logical_fb_size() noexcept;
 gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept;
 gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept;
+gfx::ClipRect map_logical_rect_stretched(const gfx::ClipRect& logicalRect) noexcept;  // EFB copies
+void set_widescreen(bool enabled) noexcept;
+float widescreen_factor() noexcept;     // render target aspect over logical aspect (1 = not wider)
+bool widescreen_expands() noexcept;     // the current perspective view is widened (Hor+)
+// Clip-space placement of the current draws on a wide target: x' = sx*x + tx*w, y' = sy*y + ty*w.
+struct WideClip {
+  float sx = 1.f, tx = 0.f, sy = 1.f, ty = 0.f;
+};
+WideClip widescreen_clip() noexcept;
+void remap_viewport() noexcept;         // re-apply the logical viewport/scissor after a mode change
 void set_logical_viewport(const gfx::Viewport& viewport) noexcept;
 void set_render_viewport(const gfx::Viewport& viewport) noexcept;
 void set_logical_scissor(const gfx::ClipRect& scissor) noexcept;

@@ -75,6 +75,10 @@ struct ConvRequest;
 }
 void queue_palette_conv(tex_palette_conv::ConvRequest req);
 
+// True once a push this frame did not fit its frame buffer (the push returned an empty range):
+// draws skip themselves for the rest of the frame.
+bool frame_overflowed() noexcept;
+
 Range push_verts(const uint8_t* data, size_t length, size_t alignment);
 template <typename T>
 Range push_verts(ArrayRef<T> data, size_t alignment) {

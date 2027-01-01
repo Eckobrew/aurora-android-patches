@@ -476,6 +476,10 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     }
   }
   auto proj = g_gxState.proj;
+  if (const auto clip = widescreen_clip(); clip.sx != 1.f || clip.tx != 0.f || clip.sy != 1.f || clip.ty != 0.f) {
+    proj.m0 = proj.m0 * Vec4{clip.sx, clip.sx, clip.sx, clip.sx} + proj.m3 * Vec4{clip.tx, clip.tx, clip.tx, clip.tx};
+    proj.m1 = proj.m1 * Vec4{clip.sy, clip.sy, clip.sy, clip.sy} + proj.m3 * Vec4{clip.ty, clip.ty, clip.ty, clip.ty};
+  }
   if constexpr (UseReversedZ) {
     proj.m2 = proj.m2 * Vec4{-1.f, -1.f, -1.f, -1.f};
   } else {

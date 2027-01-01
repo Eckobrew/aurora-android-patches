@@ -38,6 +38,7 @@ using namespace detail;
 
 namespace {
 constexpr Module Log{"aurora::gfx"};
+bool g_frameOverflowed = false; // this frame ran out of room in a frame buffer; its draws are dropped
 
 struct FrameRecorder {
   FramePacket* packet = nullptr;
@@ -284,6 +285,23 @@ void seal_pass(FramePacket& frame, uint32_t passIndex) {
 }
 
 Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignment) {
+  // A frame buffer (mapped staging memory) cannot grow mid-frame: drop the rest of the frame and
+  // have the buffer recreated larger before the next one.
+  const size_t needed = (alignment != 0 ? AURORA_ALIGN(target.size(), alignment) : target.size()) + length;
+  if (!target.owned() && needed > target.capacity()) {
+    auto& frame = current_frame_packet();
+    const auto kind = &target == &frame.verts     ? FrameBufferKind::Vertex
+                      : &target == &frame.indices ? FrameBufferKind::Index
+                      : &target == &frame.storage ? FrameBufferKind::Storage
+                                                  : FrameBufferKind::Uniform;
+    if (!g_frameOverflowed) {
+      Log.warn("Frame buffer {} overflowed ({} of {} bytes); dropping the rest of this frame",
+               magic_enum::enum_name(kind), needed, target.capacity());
+    }
+    g_frameOverflowed = true;
+    request_buffer_growth(kind, needed);
+    return {};
+  }
   if (alignment != 0) {
     const size_t begin = target.size();
     const size_t alignedBegin = AURORA_ALIGN(begin, alignment);
@@ -580,6 +598,7 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   }
   g_recorder.packet = &packet;
   g_recorder.frameSlot = frameSlot;
+  g_frameOverflowed = false;
   g_passSnapshotPools[frameSlot].used = 0;
   g_recorder.drawCallCount = 0;
   g_recorder.mergedDrawCallCount = 0;
@@ -1227,6 +1246,8 @@ void finish() {
     g_recorder.currentRenderPass = UINT32_MAX;
   }
 }
+
+bool frame_overflowed() noexcept { return g_frameOverflowed; }
 
 Range push_verts(const uint8_t* data, size_t length, size_t alignment) {
   ZoneScoped;

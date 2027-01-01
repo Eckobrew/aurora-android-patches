@@ -40,6 +40,28 @@ extern "C" {
 #define GX_AURORA_LOAD_ARRAYBASE 0x0010
 
 /**
+ * Widescreen (see AuroraSetWidescreen): the commands up to the next one of these draw to the screen
+ * (u8 1) or render into a texture (u8 0, e.g. a shadow or reflection pass), which keeps plain mapping.
+ */
+#define GX_AURORA_WIDE_SEGMENT 0x0060
+/**
+ * Widescreen: placement of the following draws on a screen wider than the logical one, a u8: 2D
+ * (orthographic, or sprites the game draws in perspective) at the logical aspect centred, at the left
+ * or right edge, stretched to the full width, or covering the screen (scaled to its width, cropped
+ * top and bottom); or 3D, which spanning the screen sees further to the sides (Hor+) and in a small
+ * viewport keeps its aspect, moved to the edge it is near.
+ */
+#define GX_AURORA_WIDE_2D 0x0061
+enum GXAuroraWide2D {
+  GX_AURORA_WIDE_CENTRE = 0,
+  GX_AURORA_WIDE_LEFT = 1,
+  GX_AURORA_WIDE_RIGHT = 2,
+  GX_AURORA_WIDE_STRETCH = 3,
+  GX_AURORA_WIDE_3D = 4,
+  GX_AURORA_WIDE_COVER = 5,
+};
+
+/**
  * Pushes a debug group to the backend graphics API. These may show in debugging tools such as RenderDoc.
  * Must be followed by a u16 string length and that many UTF-8 characters (no null terminator required).
  * It is considered an error to have unpopped debug groups at the end of the frame. They will be automatically cleared.
@@ -160,6 +182,14 @@ typedef enum _AuroraViewportPolicy {
  * When AURORA_VIEWPORT_NATIVE is used, GXSetTexCopySrc/GXSetTexCopyDst will use native framebuffer resolution.
  */
 void AuroraSetViewportPolicy(AuroraViewportPolicy policy);
+
+/**
+ * Widescreen for 4:3 content (with AURORA_VIEWPORT_STRETCH): perspective views spanning the screen
+ * see further to the sides instead of stretching (Hor+), other perspective viewports and 2D draws
+ * keep their aspect and move to the edge they are near or fill the screen (GX_AURORA_WIDE_2D),
+ * render-to-texture passes are left alone (GX_AURORA_WIDE_SEGMENT).
+ */
+void AuroraSetWidescreen(bool enabled);
 
 /**
  * Retrieves the current content framebuffer size.

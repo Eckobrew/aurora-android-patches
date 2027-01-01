@@ -15,6 +15,7 @@
 #include "../webgpu/gpu.hpp"
 #include "../webgpu/gpu_prof.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -221,7 +222,7 @@ void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false) {
   }
 
   g_stagingBuffers[slot].MapAsync(
-      wgpu::MapMode::Write, 0, StagingBufferSize, wgpu::CallbackMode::AllowSpontaneous,
+      wgpu::MapMode::Write, 0, staging_layout().size, wgpu::CallbackMode::AllowSpontaneous,
       [slot, releaseSlotOnCompletion](wgpu::MapAsyncStatus status, wgpu::StringView message) {
         if (status == wgpu::MapAsyncStatus::CallbackCancelled || status == wgpu::MapAsyncStatus::Aborted) {
           Log.warn("Buffer mapping {}: {}", magic_enum::enum_name(status), message);
@@ -239,6 +240,117 @@ void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false) {
         }
       });
 }
+
+// ---- growable frame buffers ----
+// Sizes a frame asked for but did not get (0 = no request).
+std::atomic<uint64_t> g_growVerts{0};
+std::atomic<uint64_t> g_growIndices{0};
+std::atomic<uint64_t> g_growStorage{0};
+
+void create_buffer(wgpu::Buffer& out, wgpu::BufferUsage usage, uint64_t size, const char* label) {
+  const wgpu::BufferDescriptor descriptor{
+      .label = label,
+      .usage = usage,
+      .size = size,
+  };
+  out = g_device.CreateBuffer(&descriptor);
+}
+
+// The vertex, index and storage buffers at their current sizes, and the staging buffers feeding them.
+void create_frame_buffers() {
+  create_buffer(g_resources.vertexBuffer,
+                wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst,
+                g_resources.vertexBufferSize, "Shared Vertex Buffer");
+  create_buffer(g_resources.indexBuffer, wgpu::BufferUsage::Index | wgpu::BufferUsage::CopyDst,
+                g_resources.indexBufferSize, "Shared Index Buffer");
+  create_buffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst,
+                g_resources.storageBufferSize, "Shared Storage Buffer");
+  const uint64_t stagingSize = staging_layout().size;
+  for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {
+    const auto label = fmt::format("Staging Buffer {}", i);
+    create_buffer(g_stagingBuffers[i], wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc, stagingSize,
+                  label.c_str());
+  }
+}
+
+void create_static_bind_group() {
+  const std::array entries{
+      wgpu::BindGroupEntry{
+          .binding = 0,
+          .buffer = g_resources.vertexBuffer,
+      },
+      wgpu::BindGroupEntry{
+          .binding = 1,
+          .buffer = g_resources.storageBuffer,
+      },
+  };
+  const wgpu::BindGroupDescriptor bindGroupDescriptor{
+      .label = "Static bind group",
+      .layout = g_resources.staticBindGroupLayout,
+      .entryCount = entries.size(),
+      .entries = entries.data(),
+  };
+  g_resources.staticBindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+}
+
+uint64_t grown_size(uint64_t current, uint64_t needed) {
+  uint64_t size = current;
+  while (size < needed + needed / 4) {
+    size *= 2;
+  }
+  return size;
+}
+
+bool growth_requested() noexcept {
+  return g_growVerts.load(std::memory_order_acquire) != 0 || g_growIndices.load(std::memory_order_acquire) != 0 ||
+         g_growStorage.load(std::memory_order_acquire) != 0;
+}
+
+// Recreates the frame buffers larger once every frame in flight is done with them.
+void grow_frame_buffers() {
+  ZoneScoped;
+  render_worker::synchronize();
+  // Each submitted frame maps its staging buffer again asynchronously; wait for all of them.
+  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
+    while (g_mappingStates[slot].load(std::memory_order_acquire) == BufferMapState::Mapping) {
+      wait_for_gpu_progress(std::chrono::microseconds{100});
+    }
+  }
+  auto& res = g_resources;
+  // Within the device's limits: vertex and storage buffers are also bound as storage, and the
+  // staging buffer holds all of them at once.
+  const uint64_t maxBuffer = res.limits.maxBufferSize;
+  const uint64_t maxStorage = std::min<uint64_t>(maxBuffer, res.limits.maxStorageBufferBindingSize);
+  const auto grow = [&](std::atomic<uint64_t>& request, uint64_t& size, uint64_t limit) {
+    const uint64_t needed = request.exchange(0, std::memory_order_acq_rel);
+    if (needed <= size) {
+      return;
+    }
+    const uint64_t others = staging_layout().size - size;
+    limit = std::min(limit, maxBuffer > others ? maxBuffer - others : 0);
+    const uint64_t newSize = std::min(grown_size(size, needed), limit & ~uint64_t{255});
+    if (newSize <= size) {
+      Log.warn("Frame buffer cannot grow past {} bytes (device limit); oversized frames stay cut short", size);
+      return;
+    }
+    size = newSize;
+  };
+  const uint64_t oldVerts = res.vertexBufferSize, oldIndices = res.indexBufferSize, oldStorage = res.storageBufferSize;
+  grow(g_growVerts, res.vertexBufferSize, maxStorage);
+  grow(g_growIndices, res.indexBufferSize, maxBuffer);
+  grow(g_growStorage, res.storageBufferSize, maxStorage);
+  if (res.vertexBufferSize == oldVerts && res.indexBufferSize == oldIndices && res.storageBufferSize == oldStorage) {
+    return;
+  }
+  Log.warn("Growing frame buffers: vertex {} -> {}, index {} -> {}, storage {} -> {} bytes", oldVerts,
+           res.vertexBufferSize, oldIndices, res.indexBufferSize, oldStorage, res.storageBufferSize);
+  create_frame_buffers();
+  create_static_bind_group();
+  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
+    g_mappingStates[slot].store(BufferMapState::Unmapped, std::memory_order_release);
+    map_staging_buffer(slot);
+  }
+}
 } // namespace
 
 namespace detail {
@@ -246,6 +358,39 @@ namespace detail {
 Resources& resources() noexcept { return g_resources; }
 
 const wgpu::Buffer& staging_buffer(size_t slot) { return g_stagingBuffers[slot]; }
+
+StagingLayout staging_layout() noexcept {
+  StagingLayout layout{};
+  layout.verts = 0;
+  layout.uniforms = layout.verts + g_resources.vertexBufferSize;
+  layout.indices = layout.uniforms + UniformBufferSize;
+  layout.storage = layout.indices + g_resources.indexBufferSize;
+  layout.textureUpload = layout.storage + g_resources.storageBufferSize;
+  layout.size = layout.textureUpload + (UseTextureBuffer ? TextureUploadSize : 0);
+  return layout;
+}
+
+void request_buffer_growth(FrameBufferKind kind, uint64_t needed) noexcept {
+  const auto raise = [needed](std::atomic<uint64_t>& request) {
+    uint64_t current = request.load(std::memory_order_acquire);
+    while (current < needed && !request.compare_exchange_weak(current, needed, std::memory_order_acq_rel)) {
+    }
+  };
+  switch (kind) {
+  case FrameBufferKind::Vertex:
+    raise(g_growVerts);
+    break;
+  case FrameBufferKind::Index:
+    raise(g_growIndices);
+    break;
+  case FrameBufferKind::Storage:
+    raise(g_growStorage);
+    break;
+  case FrameBufferKind::Uniform:
+    // Uniform bind groups are created against the uniform buffer all over; it keeps its size.
+    break;
+  }
+}
 
 std::optional<RegisteredDrawType> find_runtime_draw_type(DrawTypeId id) {
   std::lock_guard lock{g_runtimeTypeMutex};
@@ -406,31 +551,9 @@ void initialize() {
   // For uniform & storage buffer offset alignments
   g_device.GetLimits(&g_resources.limits);
 
-  const auto createBuffer = [](wgpu::Buffer& out, wgpu::BufferUsage usage, uint64_t size, const char* label) {
-    if (size <= 0) {
-      return;
-    }
-    const wgpu::BufferDescriptor descriptor{
-        .label = label,
-        .usage = usage,
-        .size = size,
-    };
-    out = g_device.CreateBuffer(&descriptor);
-  };
-  createBuffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, UniformBufferSize,
-               "Shared Uniform Buffer");
-  createBuffer(g_resources.vertexBuffer,
-               wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst, VertexBufferSize,
-               "Shared Vertex Buffer");
-  createBuffer(g_resources.indexBuffer, wgpu::BufferUsage::Index | wgpu::BufferUsage::CopyDst, IndexBufferSize,
-               "Shared Index Buffer");
-  createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, StorageBufferSize,
-               "Shared Storage Buffer");
-  for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {
-    const auto label = fmt::format("Staging Buffer {}", i);
-    createBuffer(g_stagingBuffers[i], wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc, StagingBufferSize,
-                 label.c_str());
-  }
+  create_buffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, UniformBufferSize,
+                "Shared Uniform Buffer");
+  create_frame_buffers();
   for (auto& state : g_mappingStates) {
     state.store(BufferMapState::Unmapped, std::memory_order_release);
   }
@@ -465,23 +588,7 @@ void initialize() {
         .entries = layoutEntries.data(),
     };
     g_resources.staticBindGroupLayout = g_device.CreateBindGroupLayout(&layoutDesc);
-    const std::array entries{
-        wgpu::BindGroupEntry{
-            .binding = 0,
-            .buffer = g_resources.vertexBuffer,
-        },
-        wgpu::BindGroupEntry{
-            .binding = 1,
-            .buffer = g_resources.storageBuffer,
-        },
-    };
-    const wgpu::BindGroupDescriptor bindGroupDescriptor{
-        .label = "Static bind group",
-        .layout = g_resources.staticBindGroupLayout,
-        .entryCount = entries.size(),
-        .entries = entries.data(),
-    };
-    g_resources.staticBindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+    create_static_bind_group();
   }
 
   {
@@ -623,6 +730,9 @@ std::optional<size_t> acquire_mapped_staging_buffer() {
 bool begin_frame() {
   ZoneScoped;
   // pace_frame_start();
+  if (growth_requested()) {
+    grow_frame_buffers();
+  }
   const size_t frameSlot = acquire_frame_slot();
   const auto stagingSlot = acquire_mapped_staging_buffer();
   if (!stagingSlot) {
@@ -644,10 +754,10 @@ bool begin_frame() {
     buf = ByteBuffer{static_cast<u8*>(stagingBuf.GetMappedRange(bufferOffset, size)), static_cast<size_t>(size)};
     bufferOffset += size;
   };
-  mapBuffer(frame.verts, VertexBufferSize);
+  mapBuffer(frame.verts, g_resources.vertexBufferSize);
   mapBuffer(frame.uniforms, UniformBufferSize);
-  mapBuffer(frame.indices, IndexBufferSize);
-  mapBuffer(frame.storage, StorageBufferSize);
+  mapBuffer(frame.indices, g_resources.indexBufferSize);
+  mapBuffer(frame.storage, g_resources.storageBufferSize);
   if constexpr (UseTextureBuffer) {
     mapBuffer(frame.textureUpload, TextureUploadSize);
   }

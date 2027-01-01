@@ -9,10 +9,18 @@ namespace aurora::gfx::detail {
 
 inline constexpr size_t FrameSlotCount = 2;
 inline constexpr size_t StagingBufferCount = FrameSlotCount + 3;
-inline constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize +
-                                              StorageBufferSize + (UseTextureBuffer ? TextureUploadSize : 0);
+// Staging buffer layout: vertices, uniforms, indices, storage, texture uploads.
+struct StagingLayout {
+  uint64_t verts, uniforms, indices, storage, textureUpload, size;
+};
+StagingLayout staging_layout() noexcept;
 
 const wgpu::Buffer& staging_buffer(size_t slot);
+
+// A frame ran out of room in one of its buffers: the rest of it is dropped, and the buffer is grown
+// to at least `needed` bytes before the next frame begins.
+enum class FrameBufferKind { Vertex, Uniform, Index, Storage };
+void request_buffer_growth(FrameBufferKind kind, uint64_t needed) noexcept;
 
 struct RegisteredDrawType {
   DrawCallback draw = nullptr;

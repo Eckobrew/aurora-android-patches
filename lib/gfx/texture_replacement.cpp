@@ -42,7 +42,7 @@ namespace aurora::texture {
 namespace {
 constexpr Module Log{"aurora::texture"};
 
-constexpr uint64_t kReplacementCacheBudgetBytes = 4294967296; // 4GB
+uint64_t kReplacementCacheBudgetBytes = 4294967296; // 4GB by default; set_replacement_cache_budget()
 constexpr uint64_t kReplacementWildcardTextureHash = kWildcardTextureHash;
 constexpr uint64_t kReplacementWildcardTlutHash = kWildcardTlutHash;
 
@@ -1567,6 +1567,12 @@ void unregister_replacements(const ReplacementKey& key) {
   if (removed) {
     wait_for_virtual_reads(waitStates);
   }
+}
+
+void set_replacement_cache_budget(uint64_t bytes) {
+  std::lock_guard lk(s_registryMutex);
+  kReplacementCacheBudgetBytes = bytes;
+  evict_replacement_cache_if_needed();
 }
 
 void clear_replacements() {

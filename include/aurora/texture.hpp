@@ -90,6 +90,8 @@ void unregister_replacements(std::span<const ReplacementRegistration> registrati
 void unregister_replacements(const ReplacementGroup& group);
 void unregister_replacements(const ReplacementKey& key);
 void clear_replacements();
+/// Most bytes of GPU memory loaded replacements keep (least recently used ones go first); 4 GB by default.
+void set_replacement_cache_budget(uint64_t bytes);
 
 ReplacementGroup load_replacement_directory(const std::filesystem::path& root, ReplacementOptions options = {});
 void reload_replacement_directory(const std::filesystem::path& root, ReplacementGroup& group,

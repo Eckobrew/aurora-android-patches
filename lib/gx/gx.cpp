@@ -235,6 +235,99 @@ Vec2<uint32_t> logical_fb_size() noexcept {
   return gfx::is_offscreen() ? gfx::get_render_target_size() : vi::configured_fb_size();
 }
 
+namespace {
+std::atomic_bool sWidescreen{false};
+
+// Where the current draws go on a target wider than the logical screen: stretched across it like
+// the plain mapping (wide perspective views, full-width 2D, texture passes), scaled to its width
+// (cover: full-screen art, cropped top and bottom), or kept at the logical aspect and moved by dx
+// logical units toward the edge they are near (anchored).
+struct WidePlacement {
+  enum Kind { Stretch, Cover, Anchor } kind;
+  float dx;
+};
+WidePlacement wide_placement(float logicalWidth, const gfx::Viewport& viewport) noexcept {
+  const float w = widescreen_factor();
+  if (w <= 1.f || widescreen_expands()) {
+    return {WidePlacement::Stretch, 0.f};
+  }
+  int anchor = g_gxState.wide2D;
+  if (anchor == GX_AURORA_WIDE_3D) {  // 3D in a small viewport (a HUD model): by its centre
+    const float cx = viewport.left + viewport.width * 0.5f;
+    anchor = cx < 0.3f * logicalWidth ? GX_AURORA_WIDE_LEFT : cx > 0.7f * logicalWidth ? GX_AURORA_WIDE_RIGHT
+                                                                                      : GX_AURORA_WIDE_CENTRE;
+  }
+  if (anchor == GX_AURORA_WIDE_STRETCH) {
+    return {WidePlacement::Stretch, 0.f};
+  }
+  if (anchor == GX_AURORA_WIDE_COVER) {
+    return {WidePlacement::Cover, 0.f};
+  }
+  const float edge = (w - 1.f) * logicalWidth * 0.5f;
+  return {WidePlacement::Anchor, anchor == GX_AURORA_WIDE_LEFT ? -edge : anchor == GX_AURORA_WIDE_RIGHT ? edge : 0.f};
+}
+
+// A small 3D viewport is placed by moving the viewport itself; 2D keeps the plain (stretched)
+// viewport and is placed through its projection (widescreen_clip), so that what reaches past the
+// logical screen's edges (the title's bubbles, sprites sliding in) is not clipped there.
+bool viewport_moves() noexcept { return g_gxState.wide2D == GX_AURORA_WIDE_3D && !widescreen_expands(); }
+} // namespace
+
+WideClip widescreen_clip() noexcept {
+  const float w = widescreen_factor();
+  if (w <= 1.f) {
+    return {};
+  }
+  if (widescreen_expands()) {  // Hor+: the viewport was widened, so narrow clip-space x to match
+    return {.sx = 1.f / w};
+  }
+  if (g_gxState.wide2D == GX_AURORA_WIDE_3D) {
+    return {};
+  }
+  const auto& vp = g_gxState.logicalViewport;
+  const auto [logicalW, logicalH] = logical_fb_size();
+  const float lw = static_cast<float>(logicalW), lh = static_cast<float>(logicalH);
+  if (vp.width <= 0.f || vp.height <= 0.f) {
+    return {};
+  }
+  const auto place = wide_placement(lw, vp);
+  if (place.kind == WidePlacement::Cover) {  // y scaled by w about the screen's middle
+    return {.sy = w, .ty = -(w - 1.f) * (vp.height + 2.f * vp.top - lh) / vp.height};
+  }
+  if (place.kind == WidePlacement::Anchor) {  // x at the logical aspect about the screen's middle, + dx
+    return {.sx = 1.f / w, .tx = ((w - 1.f) * (lw - 2.f * vp.left - vp.width) + 2.f * place.dx) / (vp.width * w)};
+  }
+  return {};
+}
+
+void set_widescreen(bool enabled) noexcept { sWidescreen.store(enabled, std::memory_order_release); }
+
+float widescreen_factor() noexcept {
+  if (!sWidescreen.load(std::memory_order_acquire) || g_gxState.wideSegment == 0 || gfx::is_offscreen() ||
+      g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
+    return 1.f;
+  }
+  const auto [logicalW, logicalH] = logical_fb_size();
+  const auto [targetW, targetH] = gfx::get_render_target_size();
+  if (logicalW == 0 || logicalH == 0 || targetW == 0 || targetH == 0) {
+    return 1.f;
+  }
+  const float w = (static_cast<float>(targetW) / static_cast<float>(targetH)) /
+                  (static_cast<float>(logicalW) / static_cast<float>(logicalH));
+  return w > 1.001f ? w : 1.f;
+}
+
+bool widescreen_expands() noexcept {
+  return widescreen_factor() > 1.f && g_gxState.projType == GX_PERSPECTIVE && g_gxState.wide2D == GX_AURORA_WIDE_3D &&
+         g_gxState.logicalViewport.width >= 0.47f * static_cast<float>(logical_fb_size().x);
+}
+
+void remap_viewport() noexcept {
+  set_render_viewport(map_logical_viewport(g_gxState.logicalViewport));
+  set_render_scissor(map_logical_scissor(g_gxState.logicalScissor));
+  g_gxState.dirty |= DirtyUniform;
+}
+
 gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept {
   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
     return logicalViewport;
@@ -248,6 +341,19 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
 
   const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
   const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
+  const auto place = wide_placement(static_cast<float>(logicalFbWidth), logicalViewport);
+  if (place.kind == WidePlacement::Anchor && viewport_moves()) {  // logical aspect (scaleY both ways), centred, moved toward its edge
+    const float left = static_cast<float>(targetWidth) * 0.5f +
+                       (logicalViewport.left + place.dx - static_cast<float>(logicalFbWidth) * 0.5f) * scaleY;
+    return {
+        .left = left,
+        .top = logicalViewport.top * scaleY,
+        .width = logicalViewport.width * scaleY,
+        .height = logicalViewport.height * scaleY,
+        .znear = logicalViewport.znear,
+        .zfar = logicalViewport.zfar,
+    };
+  }
   return {
       .left = logicalViewport.left * scaleX,
       .top = logicalViewport.top * scaleY,
@@ -258,7 +364,8 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
   };
 }
 
-gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept {
+namespace {
+gfx::ClipRect map_rect(const gfx::ClipRect& logicalScissor, bool allowWide) noexcept {
   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
     return logicalScissor;
   }
@@ -269,13 +376,27 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept 
     return logicalScissor;
   }
 
-  const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
-  const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
+  float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
+  float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
+  float offsetX = 0.f, offsetY = 0.f;
+  if (allowWide) {
+    // A scissor covering the whole logical screen keeps covering the whole target: 2D moved to the
+    // edges or scaled past it must not be clipped by it.
+    const bool full = logicalScissor.x <= 0 && logicalScissor.x + logicalScissor.width >= static_cast<int32_t>(logicalFbWidth);
+    const auto place = wide_placement(static_cast<float>(logicalFbWidth), g_gxState.logicalViewport);
+    if (place.kind == WidePlacement::Cover && !full) {
+      scaleY = scaleX;
+      offsetY = static_cast<float>(targetHeight) * 0.5f - static_cast<float>(logicalFbHeight) * 0.5f * scaleX;
+    } else if (place.kind == WidePlacement::Anchor && !full) {
+      scaleX = scaleY;
+      offsetX = static_cast<float>(targetWidth) * 0.5f + (place.dx - static_cast<float>(logicalFbWidth) * 0.5f) * scaleY;
+    }
+  }
 
-  const float left = static_cast<float>(logicalScissor.x) * scaleX;
-  const float top = static_cast<float>(logicalScissor.y) * scaleY;
-  const float right = static_cast<float>(logicalScissor.x + logicalScissor.width) * scaleX;
-  const float bottom = static_cast<float>(logicalScissor.y + logicalScissor.height) * scaleY;
+  const float left = offsetX + static_cast<float>(logicalScissor.x) * scaleX;
+  const float top = offsetY + static_cast<float>(logicalScissor.y) * scaleY;
+  const float right = offsetX + static_cast<float>(logicalScissor.x + logicalScissor.width) * scaleX;
+  const float bottom = offsetY + static_cast<float>(logicalScissor.y + logicalScissor.height) * scaleY;
 
   const auto mappedLeft = std::clamp(static_cast<int32_t>(std::floor(left)), 0, static_cast<int32_t>(targetWidth));
   const auto mappedTop = std::clamp(static_cast<int32_t>(std::floor(top)), 0, static_cast<int32_t>(targetHeight));
@@ -291,6 +412,11 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept 
       .height = mappedBottom - mappedTop,
   };
 }
+} // namespace
+
+gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept { return map_rect(logicalScissor, true); }
+
+gfx::ClipRect map_logical_rect_stretched(const gfx::ClipRect& logicalRect) noexcept { return map_rect(logicalRect, false); }
 
 void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
   if (viewport.left != g_gxState.logicalViewport.left || viewport.width != g_gxState.logicalViewport.width ||
