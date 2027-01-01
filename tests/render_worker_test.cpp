@@ -63,14 +63,17 @@ TEST(RenderWorkerQueue, PushBlocksWhenFull) {
 TEST_F(RenderWorkerTest, SyncWaitsForPriorWork) {
   std::vector<int> order;
   aurora::gfx::render_worker::initialize();
-  aurora::gfx::render_worker::enqueue_begin_frame(1, [&] { order.push_back(1); });
-  aurora::gfx::render_worker::enqueue_encode_pass(1, 0, [&] { order.push_back(2); });
-  aurora::gfx::render_worker::synchronize();
+  for (int iteration = 0; iteration < 128; ++iteration) {
+    order.clear();
+    aurora::gfx::render_worker::enqueue_begin_frame(1, [&] { order.push_back(1); });
+    aurora::gfx::render_worker::enqueue_encode_pass(1, 0, [&] { order.push_back(2); });
+    aurora::gfx::render_worker::synchronize();
 
-  ASSERT_EQ(order.size(), 2u);
-  EXPECT_EQ(order[0], 1);
-  EXPECT_EQ(order[1], 2);
-  EXPECT_TRUE(aurora::gfx::render_worker::is_idle());
+    ASSERT_EQ(order.size(), 2u);
+    EXPECT_EQ(order[0], 1);
+    EXPECT_EQ(order[1], 2);
+    EXPECT_TRUE(aurora::gfx::render_worker::is_idle());
+  }
 }
 
 TEST_F(RenderWorkerTest, ShutdownCompletesQueuedWork) {
