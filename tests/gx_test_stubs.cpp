@@ -100,6 +100,11 @@ void evict_tlut_object(u32 tlutObjId) noexcept {
 void evict_copy_texture(const void* dest) noexcept {
   g_gxState.copyTextures.erase(dest);
 }
+const GXState::CopyTextureRef* live_copy(const void* data) noexcept {
+  const auto it = g_gxState.copyTextures.find(data);
+  return it != g_gxState.copyTextures.end() ? &it->second : nullptr;
+}
+void guard_copy(GXState::CopyTextureRef&, const void*, u32) noexcept {}
 void shutdown() noexcept {}
 Vec2<uint32_t> logical_fb_size() noexcept { return {640, 480}; }
 gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept { return logicalViewport; }

@@ -97,6 +97,39 @@ void reload_replacement_directory(const std::filesystem::path& root, Replacement
 
 bool has_replacement(const GXTexObj* obj, const GXTlutObj* tlut = nullptr);
 
+/// Watches textures as they are resolved, so a program can make replacements from the texture's own picture
+/// (e.g. repaint part of it). While an observer is set, source keys are built for every texture resolved and
+/// `wants` is asked with each; for a key it wants, `decoded` gets the base level as RGBA8 (width * height * 4
+/// bytes) and may register a replacement for that key right away: the lookup that follows finds it. Both run on
+/// whichever thread resolves textures, without Aurora's registry lock held: they must be thread safe and may only
+/// call register_replacement / unregister_replacement(s) of aurora::texture. A null `wants` removes the observer.
+struct SourceObserver {
+  bool (*wants)(void* userData, const TextureSourceKey& key) = nullptr;
+  void (*decoded)(void* userData, const TextureSourceKey& key, const uint8_t* rgba, uint32_t width,
+                  uint32_t height) = nullptr;
+  void* userData = nullptr;
+  /// Optional, used instead of `decoded` when set: the same, and says whether the texture's mipmap filter is not
+  /// "none" (Dolphin writes such a texture's name with "_m"). Added last so older initialisers stay valid.
+  void (*decodedInfo)(void* userData, const TextureSourceKey& key, const uint8_t* rgba, uint32_t width,
+                      uint32_t height, bool mipmapped) = nullptr;
+};
+void set_source_observer(SourceObserver observer);
+
+/// (patch 0072) A live source: a picture the program makes from a game texture's bytes and that is drawn in its place,
+/// made again whenever those bytes change (e.g. a sharper copy of a picture the game composes while it runs). Keyed by
+/// the texture's address in game memory. `make` runs on the thread that resolves textures, without Aurora's locks
+/// held; it gets the game texture's bytes (as the GameCube stores them), size and GX format, and fills `out` with the
+/// picture to draw: GX_TF_R8_PC (sampled as intensity, like I4 / I8) or GX_TF_RGBA8_PC, of any size (texture
+/// coordinates are fractions). Returning false draws the game's own texture. A few pictures are kept per source by the
+/// bytes' content hash, so a texture that comes back to an earlier state is not made again. A null `make` removes it.
+struct LiveSource {
+  bool (*make)(void* userData, const void* data, uint32_t width, uint32_t height, uint32_t gxFormat,
+               std::vector<uint8_t>& out, uint32_t& outWidth, uint32_t& outHeight, uint32_t& outFormat) = nullptr;
+  void* userData = nullptr;
+};
+void set_live_source(const void* data, LiveSource source);
+void clear_live_sources();
+
 } // namespace aurora::texture
 
 #endif

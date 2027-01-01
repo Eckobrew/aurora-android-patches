@@ -28,9 +28,13 @@ private:
   std::shared_ptr<Impl> m_impl;
 
   friend DrawData freeze() noexcept;
+  friend bool is_empty(const DrawData& drawData) noexcept;
   friend void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexcept;
 };
 
+bool is_empty(const DrawData& drawData) noexcept; // nothing to draw (no draw lists)
+void set_overlay_hold(bool on) noexcept;          // aurora_hold_overlay
+bool overlay_hold() noexcept;
 bool is_initialized() noexcept;
 void create_context() noexcept;
 void initialize() noexcept;

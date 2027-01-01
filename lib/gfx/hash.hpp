@@ -6,6 +6,11 @@
 
 #define XXH_STATIC_LINKING_ONLY
 #include <xxhash.h>
+#ifdef AURORA_XXH_DISPATCH
+// (patch 0047) x86_64: xxHash's own run-time dispatch (xxh_x86dispatch.c): the same XXH3 hashes, bit for bit,
+// computed with AVX2 where the processor has it and with the plain SSE2 code otherwise.
+#include <xxh_x86dispatch.h>
+#endif
 
 namespace aurora {
 #if INTPTR_MAX == INT32_MAX
@@ -15,7 +20,20 @@ using HashType = XXH64_hash_t;
 #endif
 
 inline HashType xxh3_hash_s(const void* input, size_t len, HashType seed = 0) {
+#ifdef AURORA_XXH_DISPATCH
+  return static_cast<HashType>(XXH3_64bits_withSeed_dispatch(input, len, seed));
+#else
   return static_cast<HashType>(XXH3_64bits_withSeed(input, len, seed));
+#endif
+}
+
+// XXH3 128-bit hash of a larger block (texture contents).
+inline XXH128_hash_t xxh3_128(const void* input, size_t len) {
+#ifdef AURORA_XXH_DISPATCH
+  return XXH3_128bits_dispatch(input, len);
+#else
+  return XXH3_128bits(input, len);
+#endif
 }
 
 template <typename T>
@@ -31,7 +49,13 @@ public:
     XXH3_64bits_reset_withSeed(&m_state, seed);
   }
 
-  void update(const void* data, size_t size) { XXH3_64bits_update(&m_state, data, size); }
+  void update(const void* data, size_t size) {
+#ifdef AURORA_XXH_DISPATCH
+    XXH3_64bits_update_dispatch(&m_state, data, size);
+#else
+    XXH3_64bits_update(&m_state, data, size);
+#endif
+  }
 
   template <typename T>
   void update(const T& data) {

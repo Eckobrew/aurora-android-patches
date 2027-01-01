@@ -33,6 +33,9 @@ void GXSetLineWidth(u8 width, GXTexOffset texOffsets);
 void GXSetPointSize(u8 pointSize, GXTexOffset texOffsets);
 void GXEnableTexOffsets(GXTexCoordID coord, GXBool line_enable, GXBool point_enable);
 #ifdef TARGET_PC
+// Size for arrays whose size the caller doesn't know (the GameCube form of GXSetArray): each draw
+// uploads up to the highest index it uses, as the hardware reads only the entries it's asked for.
+#define GX_ARRAY_SIZE_UNKNOWN 0xFFFFFFFFu
 void GXSetArray(GXAttr attr, const void* data, u32 size, u8 stride, bool le);
 #define GXSETARRAY(attr, data, size, stride, le) GXSetArray((attr), (data), (size), (stride), (le))
 #else

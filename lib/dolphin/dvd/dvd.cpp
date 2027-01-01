@@ -24,6 +24,7 @@
 #include "dvd.hpp"
 
 #include "../../internal.hpp"
+#include "../../gx/mem_dirty.hpp"
 
 using namespace aurora::dvd::impl;
 
@@ -248,6 +249,8 @@ s32 readFromHandle(CommandDataBase* handle, void* out, s32 length, s32 offset, u
     totalRead += static_cast<s32>(read);
     remaining -= static_cast<s32>(read);
   }
+  // (patch 0064) the disc wrote game memory
+  aurora::memdirty::mark(out, static_cast<size_t>(totalRead), aurora::memdirty::TagDisc);
 
   if (transferredOut != nullptr) {
     *transferredOut = static_cast<u32>(totalRead);

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "resources.hpp"
 #include "recording.hpp"
 
@@ -9,6 +10,7 @@
 #include "../gx/gx_fmt.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -23,6 +25,8 @@ using webgpu::g_queue;
 
 namespace {
 constexpr Module Log{"aurora::gfx"};
+// aurora_set_forced_anisotropy: the sample count the port asks for every linear-filtered texture (1 = the game's own).
+std::atomic<uint16_t> g_forcedAnisotropy{1};
 
 wgpu::Extent3D physical_size(wgpu::Extent3D size, TextureFormatInfo info) {
   const uint32_t width = ((size.width + info.blockWidth - 1) / info.blockWidth) * info.blockWidth;
@@ -120,7 +124,8 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
   }
 
   uint32_t offset = 0;
-  for (uint32_t mip = 0; mip < mips; ++mip) {
+  const uint32_t gpuLevels = ref.texture.GetMipLevelCount(); // (patch 0071: may be 1 while the data holds `mips` levels)
+  for (uint32_t mip = 0; mip < mips && mip < gpuLevels; ++mip) {
     const wgpu::Extent3D mipSize{
         .width = std::max(ref.size.width >> mip, 1u),
         .height = std::max(ref.size.height >> mip, 1u),
@@ -149,7 +154,7 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
     }
     offset += dataSize;
   }
-  if (data.size() != UINT32_MAX && offset < data.size()) {
+  if (data.size() != UINT32_MAX && offset < data.size() && gpuLevels >= mips) {
     Log.warn("new_static_texture_2d[{}]: texture used {} bytes, but given {} bytes", label, offset, data.size());
   }
   return handle;
@@ -164,13 +169,16 @@ TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t m
       .height = height,
       .depthOrArrayLayers = 1,
   };
+  // (patch 0071) webgpu::g_singleLevelTextures: the GPU texture has the full-size level only; the TextureRef keeps the
+  // game's level count (the layout of the data handed to write_texture), and the uploads stop after the GPU's levels.
+  const uint32_t gpuLevels = webgpu::g_singleLevelTextures ? 1u : mips;
   const wgpu::TextureDescriptor textureDescriptor{
       .label = label,
       .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst,
       .dimension = wgpu::TextureDimension::e2D,
       .size = size,
       .format = wgpuFormat,
-      .mipLevelCount = mips,
+      .mipLevelCount = gpuLevels,
       .sampleCount = 1,
   };
   auto texture = g_device.CreateTexture(&textureDescriptor);
@@ -179,7 +187,7 @@ TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t m
       .label = viewLabel.c_str(),
       .format = wgpuFormat,
       .dimension = wgpu::TextureViewDimension::e2D,
-      .mipLevelCount = mips,
+      .mipLevelCount = gpuLevels,
   };
   wgpu::TextureComponentSwizzleDescriptor swizzle;
   if (setup_swizzle(swizzle, gxFormat)) {
@@ -269,7 +277,8 @@ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
   }
 
   uint32_t offset = 0;
-  for (uint32_t mip = 0; mip < ref.mipCount; ++mip) {
+  const uint32_t gpuLevels = ref.texture.GetMipLevelCount(); // (patch 0071: may be 1 while the data holds mipCount levels)
+  for (uint32_t mip = 0; mip < ref.mipCount && mip < gpuLevels; ++mip) {
     const wgpu::Extent3D mipSize{
         .width = std::max(ref.size.width >> mip, 1u),
         .height = std::max(ref.size.height >> mip, 1u),
@@ -298,7 +307,7 @@ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
     }
     offset += dataSize;
   }
-  if (data.size() != UINT32_MAX && offset < data.size()) {
+  if (data.size() != UINT32_MAX && offset < data.size() && gpuLevels >= ref.mipCount) {
     Log.warn("write_texture: texture used {} bytes, but given {} bytes", offset, data.size());
   }
 }
@@ -327,6 +336,25 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
     minFilter = wgpu::FilterMode::Linear;
     mipFilter = wgpu::MipmapFilterMode::Linear;
   }
+  // Anisotropic filtering the player asked for (video.texture_filtering): only for textures the game itself samples
+  // with linear filters (a nearest-filtered texture is pixel art on purpose), and not for ones with their own mip
+  // levels set by hand. A texture without mip levels still gets the taps along the long axis of its footprint.
+  if (const u16 forced = g_forcedAnisotropy.load(std::memory_order_relaxed);
+      forced > 1 && !(ref && ref->hasArbitraryMips) && minFilter == wgpu::FilterMode::Linear &&
+      magFilter == wgpu::FilterMode::Linear) {
+    maxAnisotropy = std::max(maxAnisotropy, forced);
+    mipFilter = wgpu::MipmapFilterMode::Linear;
+  }
+  // (patch 0070) AURORA_TEST_NO_MIPS=1 (test switch): every texture sampled at its full-size level only, to tell a
+  // driver that samples smaller mip levels wrongly from one that gets them uploaded wrongly.
+  static const bool testNoMips = [] {
+    const char* v = std::getenv("AURORA_TEST_NO_MIPS");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (testNoMips) {
+    minLod = 0.f;
+    maxLod = 0.f;
+  }
   return {
       .label = "Generated Filtering Sampler",
       .addressModeU = wgpu_address_mode(texObj.wrap_s()),
@@ -341,3 +369,7 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
   };
 }
 } // namespace aurora::gfx
+
+extern "C" void aurora_set_forced_anisotropy(uint16_t level) {
+  aurora::gfx::g_forcedAnisotropy.store(level < 1 ? 1 : level > 16 ? 16 : level, std::memory_order_relaxed);
+}

@@ -142,8 +142,8 @@ void GXSetViewportJitter(float left, float top, float width, float height, float
 
   sx = width / 2.0f;
   sy = -height / 2.0f;
-  ox = 340.0f + (left + width / 2.0f);
-  oy = 340.0f + (top + height / 2.0f);
+  ox = 342.0f + (left + width / 2.0f);
+  oy = 342.0f + (top + height / 2.0f);
   zmin = std::clamp(__gx->zScale * nearZ + __gx->zOffset, 0.0f, 1.6777215e7f);
   zmax = std::clamp(__gx->zScale * farZ + __gx->zOffset, 0.0f, 1.6777215e7f);
   sz = zmax - zmin;

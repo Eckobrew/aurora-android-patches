@@ -42,6 +42,7 @@ bool bind_xfb_surface(wgpu::Surface&& surface, const AuroraSurfaceDesc& desc);
 bool replace_xfb_surface(const AuroraSurfaceDesc& desc);
 
 bool is_sdl_xfb() noexcept;
+void overlay_counts(uint32_t* all, uint32_t* withOverlay) noexcept; // aurora_overlay_counts
 bool ensure_sdl_target();
 void retire_sdl_targets();
 void resize_sdl_target(PresentTargetId id, uint32_t width, uint32_t height, uint32_t nativeWidth,

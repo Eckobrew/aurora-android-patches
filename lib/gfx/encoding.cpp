@@ -34,9 +34,14 @@ namespace {
 constexpr Module Log{"aurora::gfx"};
 WGPURenderPipeline g_currentPipeline = nullptr;
 
+// WebGPU only accepts depths in [0, 1], and rejects -0.0, which GameCube code produces (e.g. a near
+// value computed as 0 * -1). Clamped, with -0.0 becoming 0.
+// TODO(accuracy): a depth range really outside [0, 1] would need the GameCube's behaviour.
+float clamp_depth(float d) { return d > 0.f ? (d < 1.f ? d : 1.f) : 0.f; }
+
 void apply_viewport(const wgpu::RenderPassEncoder& pass, const Viewport& vp) {
-  const float minDepth = gx::UseReversedZ ? 1.f - vp.zfar : vp.znear;
-  const float maxDepth = gx::UseReversedZ ? 1.f - vp.znear : vp.zfar;
+  const float minDepth = clamp_depth(gx::UseReversedZ ? 1.f - vp.zfar : vp.znear);
+  const float maxDepth = clamp_depth(gx::UseReversedZ ? 1.f - vp.znear : vp.zfar);
   pass.SetViewport(vp.left, vp.top, vp.width, vp.height, minDepth, maxDepth);
 }
 
@@ -108,6 +113,7 @@ void execute_encoder_task(wgpu::CommandEncoder& cmd, FramePacket& frame, const E
 void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, RenderPass& passInfo) {
   ZoneScoped;
   g_currentPipeline = nullptr;
+  gx::reset_draw_state_cache();
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> lastDebugGroupStack;
 #endif
@@ -161,6 +167,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
     case CommandType::CustomDraw: {
       render_custom_draw(cmd.data.customDraw, pass, passInfo);
       g_currentPipeline = nullptr;
+      gx::reset_draw_state_cache();
       pass.SetBindGroup(0, resources().staticBindGroup);
       pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
       if (hasViewport) {
@@ -183,6 +190,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
     pass.PopDebugGroup();
   }
 #endif
+  gx::reset_draw_state_cache(); // (also lets go of the pipeline / bind group it held)
 }
 
 void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {

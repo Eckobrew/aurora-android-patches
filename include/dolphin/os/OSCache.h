@@ -2,6 +2,7 @@
 #define _DOLPHIN_OSCACHE_H_
 
 #include <dolphin/types.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,6 +16,10 @@ void DCStoreRangeNoSync(void* addr, u32 nBytes);
 void DCZeroRange(void* addr, u32 nBytes);
 void DCTouchRange(void* addr, u32 nBytes);
 void ICInvalidateRange(void* addr, u32 nBytes);
+
+/* (patch 0064) the port's own writers of game memory tell the texture cache what they changed (lib/gx/mem_dirty.hpp) */
+void AuroraMemDirty(const void* addr, size_t nBytes);
+void AuroraMemDirtyAll(void);
 
 #ifdef TARGET_PC
 extern void* LCGetBase(void);

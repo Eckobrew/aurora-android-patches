@@ -1,6 +1,11 @@
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <cstdint>
+#include <deque>
 #include <mutex>
+#include <thread>
 #include <optional>
 #include <string>
 #include <filesystem>
@@ -34,6 +39,49 @@ static std::vector<uint8_t> compress_buffer;
 constexpr int CACHE_SCHEMA = 2;
 // % of rows pruned to trigger a full VACUUM
 constexpr uint64_t VacuumPrunePercentThreshold = 25;
+
+// Several programs may share one cache file (two copies of the game, a helper run). SQLite lets one of them write at
+// a time; without a busy timeout the other's write fails at once with "database is locked".
+// Opening and the schema check wait this long for the other program (start-up, nothing is drawn yet):
+constexpr int InitBusyTimeoutMs = 5000;
+// A store waits only this long (it runs while the game draws); if the database is still busy the entry is kept in
+// memory and a helper thread stores it when the database is free again.
+constexpr int StoreBusyTimeoutMs = 25;
+// The last try when the cache shuts down.
+constexpr int ShutdownBusyTimeoutMs = 3000;
+constexpr auto DeferredRetryInterval = std::chrono::milliseconds(100);
+
+struct DeferredStore {
+  XXH128_hash_t keyHash;
+  std::vector<uint8_t> value; // as stored (compressed or not)
+  size_t valueSize;           // uncompressed size
+  int compressed;
+};
+// (All under cache_mutex. On the heap and never freed: the helper thread is detached, so a program that ends without
+// cache_shutdown neither aborts on a joinable std::thread nor has the thread touch destroyed objects.)
+static std::deque<DeferredStore>& deferred_stores = *new std::deque<DeferredStore>;
+static std::condition_variable& deferred_cv = *new std::condition_variable;
+static std::atomic<uint32_t> deferred_count{0};
+static uint64_t deferred_total = 0;
+static uint32_t deferred_bursts = 0; // times the database went from free to busy
+constexpr uint32_t MaxLoggedBursts = 3;
+static bool deferred_stop = false;
+static bool deferred_thread_running = false;
+
+// Ends the helper thread (it stores nothing more) and waits until it has.
+static void stop_deferred_worker() {
+  std::unique_lock lock(cache_mutex);
+  deferred_stop = true;
+  deferred_cv.notify_all();
+  deferred_cv.wait_for(lock, std::chrono::seconds(5), [] { return !deferred_thread_running; });
+}
+// Destroyed before the objects above when the program ends by exit(): the helper thread is stopped first.
+static struct DeferredExitGuard {
+  ~DeferredExitGuard() { stop_deferred_worker(); }
+} deferred_exit_guard;
+// Rows with a higher rowid were stored after this program opened the database (by it or by another program):
+// cache_prune leaves them alone, since "not used by this run" says nothing about another program's new entries.
+static sqlite3_int64 prune_max_rowid = 0;
 
 static std::filesystem::path cache_path() {
   return io::fs_path_from_string(g_config.cachePath) / "dawn_cache.db";
@@ -109,6 +157,7 @@ static bool cache_init_core() {
     Log.error("Failed to open database: {}", sqlite3_errmsg(db));
     return false;
   }
+  sqlite3_busy_timeout(db, InitBusyTimeoutMs);
 
   // WAL mode + NORMAL = no need for disk syncs, consistent but not durable is fine.
   ret = sqlite::exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
@@ -136,6 +185,16 @@ static bool cache_init_core() {
     return false;
   }
 
+  prune_max_rowid = 0;
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v3(db, "SELECT COALESCE(MAX(rowid), 0) FROM cache", -1, 0, &stmt, nullptr) == SQLITE_OK) {
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+      prune_max_rowid = sqlite3_column_int64(stmt, 0);
+    }
+  }
+  sqlite3_finalize(stmt);
+
+  sqlite3_busy_timeout(db, StoreBusyTimeoutMs);
   return true;
 }
 
@@ -280,6 +339,7 @@ size_t load_from_cache(void const* key, size_t keySize, void* value, size_t valu
     foundSize = 0;
   } else {
     Log.error("Looking up cache key failed: {}", sqlite3_errmsg(db));
+    sqlite3_reset(load_stmt);
     return 0;
   }
 
@@ -292,16 +352,107 @@ size_t load_from_cache(void const* key, size_t keySize, void* value, size_t valu
   return foundSize;
 }
 
+enum class StoreResult { Stored, Busy, Failed };
+
+// One row in its own transaction (cache_mutex held). Busy: another program holds the database's write lock.
+static StoreResult store_row(const XXH128_hash_t& keyHash, const void* storedValue, sqlite3_uint64 storedValueSize,
+                             size_t valueSize, int compressed) {
+  sqlite::Transaction tx(db, Log, true, true);
+  if (!tx) {
+    if (tx.busy()) {
+      return StoreResult::Busy;
+    }
+    Log.error("Failed to open store transaction");
+    return StoreResult::Failed;
+  }
+
+  check(sqlite3_bind_blob64(store_stmt, 1, &keyHash, sizeof(keyHash), SQLITE_STATIC));
+  check(sqlite3_bind_blob64(store_stmt, 2, storedValue, storedValueSize, SQLITE_STATIC));
+  check(sqlite3_bind_int64(store_stmt, 3, static_cast<sqlite3_int64>(valueSize)));
+  check(sqlite3_bind_int(store_stmt, 4, compressed));
+
+  const auto ret = sqlite3_step(store_stmt);
+  if (ret != SQLITE_DONE) {
+    // Error or something
+    Log.error("Failed to insert row: {}", sqlite3_errmsg(db));
+  }
+  sqlite3_reset(store_stmt);
+  sqlite3_clear_bindings(store_stmt);
+  if (ret != SQLITE_DONE) {
+    return StoreResult::Failed;
+  }
+
+  tx.commit();
+  if (tx) {
+    return StoreResult::Failed; // (the commit failed and said why; rolled back)
+  }
+  cache_keys_used.push_back(keyHash);
+  return StoreResult::Stored;
+}
+
+// Stores the entries that waited for the database, oldest first, until it is busy again (cache_mutex held).
+static void flush_deferred_stores() {
+  if (db == nullptr) {
+    return;
+  }
+  bool busy = false;
+  while (!deferred_stores.empty()) {
+    const auto& entry = deferred_stores.front();
+    const auto result = store_row(entry.keyHash, entry.value.data(), entry.value.size(), entry.valueSize, entry.compressed);
+    if (result == StoreResult::Busy) {
+      busy = true;
+      break;
+    }
+    deferred_stores.pop_front(); // (stored; or failed for another reason, which was logged: not tried again)
+  }
+  deferred_count.store(static_cast<uint32_t>(deferred_stores.size()));
+  if (!busy && deferred_total != 0 && deferred_bursts <= MaxLoggedBursts) {
+    Log.info("Shader cache: the database is free again; all {} entries that waited for it so far are stored{}",
+             deferred_total, deferred_bursts == MaxLoggedBursts ? " (further messages like this are left out)" : "");
+  }
+}
+
+static void deferred_worker() {
+  std::unique_lock lock(cache_mutex);
+  while (true) {
+    deferred_cv.wait(lock, [] { return deferred_stop || !deferred_stores.empty(); });
+    if (deferred_stop) {
+      deferred_thread_running = false;
+      deferred_cv.notify_all();
+      return;
+    }
+    flush_deferred_stores();
+    if (!deferred_stores.empty()) {
+      deferred_cv.wait_for(lock, DeferredRetryInterval, [] { return deferred_stop; });
+    }
+  }
+}
+
+// Keeps an entry the database was too busy to take (cache_mutex held).
+static void defer_store(const XXH128_hash_t& keyHash, const void* storedValue, size_t storedValueSize, size_t valueSize,
+                        int compressed) {
+  if (deferred_stores.empty() && ++deferred_bursts <= MaxLoggedBursts) {
+    Log.warn("Shader cache: the database is busy (another program is using it); new entries wait in memory and are "
+             "stored when it is free");
+  }
+  const auto* bytes = static_cast<const uint8_t*>(storedValue);
+  deferred_stores.push_back({keyHash, std::vector<uint8_t>(bytes, bytes + storedValueSize), valueSize, compressed});
+  deferred_count.store(static_cast<uint32_t>(deferred_stores.size()));
+  ++deferred_total;
+  if (!deferred_thread_running) {
+    deferred_thread_running = true;
+    deferred_stop = false;
+    std::thread(deferred_worker).detach();
+  }
+  deferred_cv.notify_all();
+}
+
+uint32_t cache_deferred_count() { return deferred_count.load(); }
+
 void store_to_cache(void const* key, size_t keySize, void const* value, size_t valueSize, void*) {
   std::lock_guard lock(cache_mutex);
 
   if (!cache_init()) {
-    return;
-  }
-
-  sqlite::Transaction tx(db, Log, true);
-  if (!tx) {
-    Log.error("Failed to open store transaction");
     return;
   }
 
@@ -333,25 +484,12 @@ void store_to_cache(void const* key, size_t keySize, void const* value, size_t v
 #endif
 
   const auto keyHash = XXH128(key, keySize, 0);
-  check(sqlite3_bind_blob64(store_stmt, 1, &keyHash, sizeof(keyHash), SQLITE_TRANSIENT));
-  check(
-      sqlite3_bind_blob64(store_stmt, 2, storedValue, storedValueSize, compressed ? SQLITE_STATIC : SQLITE_TRANSIENT));
-  check(sqlite3_bind_int64(store_stmt, 3, static_cast<sqlite3_int64>(valueSize)));
-  check(sqlite3_bind_int(store_stmt, 4, compressed));
-
-  const auto ret = sqlite3_step(store_stmt);
-  if (ret != SQLITE_DONE) {
-    // Error or something
-    Log.error("Failed to insert row: {}", sqlite3_errmsg(db));
-    return;
+  // While older entries still wait for the database, a new one waits behind them (no second wait for the lock while
+  // the game draws; the helper thread stores them in order).
+  if (!deferred_stores.empty() ||
+      store_row(keyHash, storedValue, storedValueSize, valueSize, compressed) == StoreResult::Busy) {
+    defer_store(keyHash, storedValue, static_cast<size_t>(storedValueSize), valueSize, compressed);
   }
-
-  check(sqlite3_reset(store_stmt));
-  check(sqlite3_bind_null(store_stmt, 2));
-  check(sqlite3_bind_null(store_stmt, 4));
-
-  tx.commit();
-  cache_keys_used.push_back(keyHash);
 }
 
 void cache_prune() {
@@ -367,9 +505,13 @@ void cache_prune() {
   uint64_t totalRows = 0;
   sqlite3_int64 deletedRows = 0;
   {
-    sqlite::Transaction tx(db, Log, true);
+    sqlite::Transaction tx(db, Log, true, true);
     if (!tx) {
-      Log.error("Failed to open dawn cache prune transaction");
+      if (tx.busy()) {
+        Log.warn("Skipping Dawn cache prune: the database is busy (another program is using it)");
+      } else {
+        Log.error("Failed to open dawn cache prune transaction");
+      }
       return;
     }
 
@@ -383,11 +525,14 @@ void cache_prune() {
     }
     totalRows = *totalRowsResult;
 
-    const auto ret = sqlite::exec(db,
-                                  "DELETE FROM cache "
-                                  "WHERE NOT EXISTS ("
-                                  "  SELECT 1 FROM cache_keys_used WHERE cache_keys_used.key = cache.key"
-                                  ")");
+    // Only rows that were there when this program opened the database: newer ones are this run's own, or another
+    // running program's new entries, which this run can't know.
+    const auto pruneSql = fmt::format("DELETE FROM cache "
+                                      "WHERE rowid <= {} AND NOT EXISTS ("
+                                      "  SELECT 1 FROM cache_keys_used WHERE cache_keys_used.key = cache.key"
+                                      ")",
+                                      static_cast<long long>(prune_max_rowid));
+    const auto ret = sqlite::exec(db, pruneSql.c_str());
     if (ret != SQLITE_OK) {
       Log.error("Failed to prune dawn cache rows: {}", sqlite3_errmsg(db));
       return;
@@ -418,6 +563,25 @@ void cache_prune() {
 }
 
 void cache_shutdown() {
+  stop_deferred_worker();
+  {
+    std::lock_guard lock(cache_mutex);
+    if (db != nullptr && !deferred_stores.empty()) {
+      // The last chance for entries still waiting: wait longer for the other program.
+      sqlite3_busy_timeout(db, ShutdownBusyTimeoutMs);
+      flush_deferred_stores();
+    }
+    if (!deferred_stores.empty()) {
+      Log.warn("Shader cache: {} entries could not be stored (the database stayed busy); they are compiled again "
+               "next time",
+               deferred_stores.size());
+    }
+    deferred_stores.clear();
+    deferred_count.store(0);
+    deferred_total = 0;
+    deferred_bursts = 0;
+    deferred_stop = false;
+  }
 #if defined(AURORA_CACHE_USE_ZSTD)
   compress_buffer.clear();
 #endif

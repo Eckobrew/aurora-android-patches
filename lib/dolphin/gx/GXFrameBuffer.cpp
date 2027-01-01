@@ -18,13 +18,19 @@ aurora::Vec2<uint32_t> scale_copy_dst(u32 logicalWidth, u32 logicalHeight) {
   }
 
   const auto [logicalFbWidth, logicalFbHeight] = aurora::gx::logical_fb_size();
-  const auto [targetWidth, targetHeight] = aurora::gfx::get_render_target_size();
+  const auto [targetWidth, targetHeight] = aurora::gfx::get_render_target_display_size();
   if (logicalFbWidth == 0 || logicalFbHeight == 0 || targetWidth == 0 || targetHeight == 0) {
     return {logicalWidth, logicalHeight};
   }
 
-  const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
+  float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
   const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
+  // Widescreen: a copy of part of the picture keeps its 4:3 pixels (map_logical_scissor); only a copy of the
+  // whole width gets the wide EFB's.
+  if (const auto wide = aurora::gx::wide_map();
+      wide.on && !wide.full_width(static_cast<float>(g_gxState.texCopySrc.x), static_cast<float>(g_gxState.texCopySrc.width))) {
+    scaleX = scaleY;
+  }
   const auto scaledWidth = std::max<u32>(static_cast<u32>(std::lround(static_cast<float>(logicalWidth) * scaleX)), 1);
   const auto scaledHeight = std::max<u32>(static_cast<u32>(std::lround(static_cast<float>(logicalHeight) * scaleY)), 1);
   return {scaledWidth, scaledHeight};
@@ -46,6 +52,15 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
   current.width = g_gxState.texCopyDstWidth;
   current.height = g_gxState.texCopyDstHeight;
   current.pixelFormat = g_gxState.pixelFmt;
+  // Widescreen: a copy of the whole width holds the wide picture (scale_copy_dst); draws sampling it know.
+  const auto wide = wide_map();
+  current.wideUvScale =
+      wide.on && wide.full_width(static_cast<float>(g_gxState.texCopySrc.x), static_cast<float>(g_gxState.texCopySrc.width))
+          ? wide.projScale
+          : 0.f;
+
+  // (patch 0078) at least this many bytes were meant to be written: width * height at 4 bits a pixel
+  guard_copy(current, dest, static_cast<u32>((static_cast<uint64_t>(current.width) * current.height) / 2));
 
   const auto clearColor = clear && g_gxState.colorUpdate;
   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);

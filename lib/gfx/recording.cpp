@@ -20,7 +20,10 @@
 #endif
 #include "../window.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <optional>
@@ -284,7 +287,68 @@ void seal_pass(FramePacket& frame, uint32_t passIndex) {
   pass.sealed = true;
 }
 
+// (patch 0067) A frame's vertex / index / uniform / storage buffer is a fixed-size piece of GPU memory. Pushing past
+// its end used to abort the program (ByteBuffer::resize on a mapped view). Now: the push is refused, the first one
+// (then every 1000th) is logged, a flag says so (take_push_overflow: the draw that needed it is left out), and the
+// range handed back lies inside the buffer (offset 0) so nothing reads or writes outside it.
+// XD_GX_LIMIT_<VERTS|INDICES|UNIFORMS|STORAGE>=<bytes> (tests): the buffer counts as that big.
+namespace {
+bool g_pushOverflow = false;
+uint64_t g_pushOverflowCount = 0;
+size_t buffer_limit(const char* name, size_t capacity) {
+  const char* text = std::getenv(name);
+  if (text == nullptr || *text == 0) {
+    return capacity;
+  }
+  const auto value = static_cast<size_t>(std::strtoull(text, nullptr, 10));
+  return value < capacity ? value : capacity;
+}
+size_t effective_capacity(const ByteBuffer& target, const FramePacket& frame) {
+  static const size_t verts = buffer_limit("XD_GX_LIMIT_VERTS", SIZE_MAX);
+  static const size_t indices = buffer_limit("XD_GX_LIMIT_INDICES", SIZE_MAX);
+  static const size_t uniforms = buffer_limit("XD_GX_LIMIT_UNIFORMS", SIZE_MAX);
+  static const size_t storage = buffer_limit("XD_GX_LIMIT_STORAGE", SIZE_MAX);
+  size_t limit = SIZE_MAX;
+  if (&target == &frame.verts) {
+    limit = verts;
+  } else if (&target == &frame.indices) {
+    limit = indices;
+  } else if (&target == &frame.uniforms) {
+    // (the frame's last pass appends gx::MaxUniformSize bytes of padding: always keep room for it)
+    limit = uniforms;
+    return std::min(limit, target.capacity() - gx::MaxUniformSize);
+  } else if (&target == &frame.storage) {
+    limit = storage;
+  }
+  return std::min(limit, target.capacity());
+}
+const char* buffer_name(const ByteBuffer& target, const FramePacket& frame) {
+  return &target == &frame.verts      ? "vertex"
+         : &target == &frame.indices  ? "index"
+         : &target == &frame.uniforms ? "uniform"
+         : &target == &frame.storage  ? "storage"
+                                      : "texture upload";
+}
+Range refuse_push(const ByteBuffer& target, size_t length, size_t capacity) {
+  g_pushOverflow = true;
+  if (g_pushOverflowCount++ % 1000 == 0) {
+    Log.warn("A frame's {} buffer is full ({} of {} bytes used, {} more wanted): the draw(s) that need it are left "
+             "out ({} so far)",
+             buffer_name(target, current_frame_packet()), target.size(), capacity, length, g_pushOverflowCount);
+  }
+  return {0, static_cast<uint32_t>(std::min<size_t>(length, capacity))};
+}
+} // namespace
+
 Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignment) {
+  {
+    const size_t capacity = effective_capacity(target, current_frame_packet());
+    const size_t begin = target.size();
+    const size_t alignedBegin = alignment != 0 ? AURORA_ALIGN(begin, alignment) : begin;
+    if (alignedBegin + length > capacity) {
+      return refuse_push(target, length, capacity);
+    }
+  }
   if (alignment != 0) {
     const size_t begin = target.size();
     const size_t alignedBegin = AURORA_ALIGN(begin, alignment);
@@ -300,6 +364,14 @@ Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignm
 }
 
 Range map(ByteBuffer& target, size_t length, size_t alignment) {
+  {
+    const size_t capacity = effective_capacity(target, current_frame_packet());
+    const size_t begin = target.size();
+    const size_t alignedBegin = alignment != 0 ? AURORA_ALIGN(begin, alignment) : begin;
+    if (alignedBegin + length > capacity) {
+      return refuse_push(target, length, capacity);
+    }
+  }
   if (alignment != 0) {
     const size_t begin = target.size();
     const size_t alignedBegin = AURORA_ALIGN(begin, alignment);
@@ -357,6 +429,9 @@ T& inline_payload(void* ptr) noexcept {
 
 template <auto Renderer, InlinePayload T>
 void encode_draw(void* payload, const wgpu::RenderPassEncoder& pass, const RenderPass& passInfo) {
+  if constexpr (!std::is_same_v<T, gx::DrawData>) {
+    gx::reset_draw_state_cache(); // another kind of draw sets its own bind groups / buffers
+  }
   const T& data = inline_payload<T>(payload);
   if constexpr (std::is_invocable_v<decltype(Renderer), const T&, const wgpu::RenderPassEncoder&,
                                     const wgpu::Extent3D&>) {
@@ -578,6 +653,8 @@ struct PresentPool {
 std::array<PresentPool, FrameSlotCount> g_presentPools;
 
 webgpu::TextureWithSampler g_xfb;
+// g_xfb holds a display copy (GXCopyDisp); until the first one, the EFB's displayed lines (finish).
+bool g_xfbFromCopyDisp = false;
 
 const webgpu::TextureWithSampler& acquire_xfb(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
   if (!g_xfb.texture || g_xfb.size.width != width || g_xfb.size.height != height || g_xfb.format != format) {
@@ -653,6 +730,60 @@ present::Request record_present(present::TargetSnapshot target, webgpu::TextureW
 }
 } // namespace
 
+// A present of the picture the last display copy made, in the middle of the frame: its own resample (a copy of the
+// XFB as it is now) and its own request, in the order of the frame's operations. The frame's last picture is presented
+// at frame end as always.
+bool present_extra_picture() {
+  gx::fifo::drain();
+  if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX || g_recorder.inOffscreen) {
+    return false;
+  }
+  auto& frame = current_frame_packet();
+  if (!frame.efb.xfb.state || !g_xfb.view) {
+    return false;
+  }
+  auto& pass = current_render_passes()[g_recorder.currentRenderPass];
+  pass.discardable = false;
+  enqueue_pass(frame, g_recorder.currentRenderPass);
+  auto request = record_present(frame.efb.xfb, g_xfb, true);
+  request.primary = true;
+  frame.presents.push_back(std::move(request));
+  resume_pass_loading(pass);
+  return true;
+}
+
+// How full the frame being recorded is: the fullest of its vertex, uniform, index and storage buffers (0..1).
+float frame_buffer_use() noexcept {
+  if (!g_recorder.active()) {
+    return 0.f;
+  }
+  const auto& frame = g_recorder.frame();
+  const auto part = [](size_t used, uint64_t size) { return static_cast<float>(used) / static_cast<float>(size); };
+  return std::max({part(frame.verts.size(), VertexBufferSize), part(frame.uniforms.size(), UniformBufferSize),
+                   part(frame.indices.size(), IndexBufferSize), part(frame.storage.size(), StorageBufferSize)});
+}
+
+size_t storage_used() noexcept {
+  return g_recorder.active() ? g_recorder.frame().storage.size() : 0;
+}
+
+size_t storage_capacity() noexcept { return StorageBufferSize; }
+
+bool take_push_overflow() noexcept {
+  const bool value = g_pushOverflow;
+  g_pushOverflow = false;
+  return value;
+}
+
+bool storage_has_room(size_t length) noexcept {
+  if (!g_recorder.active()) {
+    return true; // (push_storage itself says what is wrong then)
+  }
+  const size_t align = static_cast<size_t>(resources().limits.minStorageBufferOffsetAlignment);
+  const size_t begin = AURORA_ALIGN(g_recorder.frame().storage.size(), align != 0 ? align : 1);
+  return begin + length <= StorageBufferSize;
+}
+
 namespace detail {
 
 void prepare_recording() {
@@ -681,6 +812,13 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   set_efb_targets(pass);
   pass.colorAttachments[SceneColorAttachmentIndex].clearValue = gx::g_gxState.clearColor;
   pass.clearDepthValue = gx::clear_depth_value();
+  // The EFB keeps its contents from one frame to the next, as the hardware's does: only an EFB copy with
+  // clear (or a clear the game draws) empties it. A frame can end between the game's last draw and its
+  // GXCopyDisp, and the copy must still see the picture. (A new EFB texture starts zeroed.)
+  for (uint32_t i = 0; i < pass.colorAttachmentCount; ++i) {
+    pass.colorAttachments[i].clear = false;
+  }
+  pass.clearDepth = false;
   g_recorder.currentRenderPass = 0;
   g_recorder.cachedViewport = gx::map_logical_viewport(gx::g_gxState.logicalViewport);
   g_recorder.cachedScissor = gx::map_logical_scissor(gx::g_gxState.logicalScissor);
@@ -702,6 +840,15 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, 
   const bool resample = !rmlBindGroup || rmlOverlay;
   auto request = record_present(efb.xfb, xfb_present_source(), resample);
   request.primary = true;
+  // The extra pictures handed over earlier in this frame (present_extra_picture) show the overlay too: it is drawn once
+  // per frame, and with several pictures per frame it would otherwise be on the last one only (flicker).
+  if (drawData && imgui::overlay_hold()) {
+    for (auto& earlier : frame.presents) {
+      if (earlier.primary && !earlier.imguiDrawData) {
+        earlier.imguiDrawData = drawData;
+      }
+    }
+  }
   request.imguiDrawData = std::move(drawData);
   request.rmlBindGroup = std::move(rmlBindGroup);
   request.rmlOverlay = rmlOverlay;
@@ -750,6 +897,7 @@ void shutdown_recording() {
     pool = {};
   }
   g_xfb = {};
+  g_xfbFromCopyDisp = false;
   g_recorder.currentRenderPass = UINT32_MAX;
   g_offscreenCache.clear();
   g_recorder.offscreenColor = {};
@@ -949,6 +1097,17 @@ Vec2<uint32_t> get_render_target_size() noexcept {
   return {windowSize.fb_width, windowSize.fb_height};
 }
 
+Vec2<uint32_t> get_render_target_display_size() noexcept {
+  auto size = get_render_target_size();
+  if (g_recorder.active() && !g_recorder.inOffscreen && g_recorder.currentRenderPass < current_render_passes().size()) {
+    const auto displayHeight = current_frame_packet().efb.size.fb_height;
+    if (displayHeight != 0 && displayHeight < size.y) {
+      size.y = displayHeight;
+    }
+  }
+  return size;
+}
+
 void set_viewport(const Viewport& cmd) noexcept {
   if (cmd != g_recorder.cachedViewport) {
     push_command(CommandType::SetViewport, Command::Data{.setViewport = cmd});
@@ -1081,6 +1240,7 @@ void copy_disp(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
     prevPass.xfbDst =
         acquire_xfb(static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top), color.format).texture;
     prevPass.xfbRect = {.x = left, .y = top, .width = right - left, .height = bottom - top};
+    g_xfbFromCopyDisp = true;
   }
   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
   resume_pass_after_copy(prevPass, rect, clearColor, clearAlpha, clearDepth, clearColorValue, clearDepthValue);
@@ -1299,6 +1459,11 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
 
 bool readback::capture_color(StreamHandle stream, uint64_t key, uint32_t* widthOut, uint32_t* heightOut) {
   gx::fifo::drain();
+  return capture_color_at(stream, next_sequence(stream), key, widthOut, heightOut);
+}
+
+bool readback::capture_color_at(StreamHandle stream, uint64_t sequence, uint64_t key, uint32_t* widthOut,
+                                uint32_t* heightOut) {
   if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX || !valid_stream(stream)) {
     return false;
   }
@@ -1311,12 +1476,14 @@ bool readback::capture_color(StreamHandle stream, uint64_t key, uint32_t* widthO
   if (color.format != wgpu::TextureFormat::RGBA8Unorm && color.format != wgpu::TextureFormat::BGRA8Unorm) {
     return false;
   }
+  // Only the displayed lines, not the EFB's hidden ones below them.
+  const auto height = get_render_target_display_size().y;
 
-  const auto bytes = uint64_t{color.size.width} * color.size.height * 4;
+  const auto bytes = uint64_t{color.size.width} * height * 4;
   if (bytes > UINT32_MAX) {
     return false;
   }
-  auto job = create_job(stream, next_sequence(stream), JobKind::Color,
+  auto job = create_job(stream, sequence, JobKind::Color,
                         {{
                             .key = key,
                             .payloadSize = static_cast<uint32_t>(bytes),
@@ -1328,16 +1495,16 @@ bool readback::capture_color(StreamHandle stream, uint64_t key, uint32_t* widthO
 
   job->colorTexture = pass.copySourceTexture;
   job->colorWidth = color.size.width;
-  job->colorHeight = color.size.height;
+  job->colorHeight = height;
   job->colorRowPitch = AURORA_ALIGN(color.size.width * 4, 256);
   job->colorFormat = color.format;
   job->packet->imageWidth = color.size.width;
-  job->packet->imageHeight = color.size.height;
+  job->packet->imageHeight = height;
   if (widthOut) {
     *widthOut = color.size.width;
   }
   if (heightOut) {
-    *heightOut = color.size.height;
+    *heightOut = height;
   }
 
   pass.presentConsumer = true;
@@ -1358,6 +1525,7 @@ ReadbackCapture readback_capture() noexcept {
       .offscreen = g_recorder.inOffscreen,
       .width = size.width,
       .height = size.height,
+      .displayHeight = get_render_target_display_size().y,
   };
 }
 
@@ -1470,6 +1638,16 @@ void finish() {
   AURORA_ASSERT(!g_recorder.inOffscreen, "finish called while offscreen rendering is active");
   if (g_recorder.currentRenderPass != UINT32_MAX) {
     auto& frame = current_frame_packet();
+    // Without a display copy the EFB itself is shown (xfb_present_source). Its texture also holds the hidden
+    // lines below the display (efb.cpp), so show only the displayed ones: copy them out like a GXCopyDisp.
+    auto& pass = current_render_passes()[g_recorder.currentRenderPass];
+    const auto& color = pass.colorAttachments[SceneColorAttachmentIndex];
+    const auto displayHeight = get_render_target_display_size().y;
+    if (!g_xfbFromCopyDisp && !pass.xfbDst && pass.copySourceTexture && displayHeight < color.size.height) {
+      pass.xfbDst = acquire_xfb(color.size.width, displayHeight, color.format).texture;
+      pass.xfbRect = {.x = 0, .y = 0, .width = static_cast<int32_t>(color.size.width),
+                      .height = static_cast<int32_t>(displayHeight)};
+    }
     frame.uniforms.append_zeroes(gx::MaxUniformSize);
     enqueue_pass(frame, g_recorder.currentRenderPass);
     g_recorder.currentRenderPass = UINT32_MAX;

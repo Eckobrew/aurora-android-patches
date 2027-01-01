@@ -47,6 +47,9 @@ extern wgpu::Queue g_queue;
 extern wgpu::Adapter g_adapter;
 extern wgpu::TextureFormat g_efbFormat;
 extern wgpu::BackendType g_backendType;
+// (patch 0071) Textures made with their full-size level only (the game's smaller levels are not given to the GPU):
+// on for Intel + D3D11 (gpu.cpp), AURORA_TEXTURE_MIPS=keep|single overrides it.
+extern bool g_singleLevelTextures;
 extern GraphicsConfig g_graphicsConfig;
 extern TextureWithSampler g_frameBuffer;
 extern TextureWithSampler g_frameBufferResolved;
@@ -67,6 +70,7 @@ TextureWithSampler create_render_texture(uint32_t width, uint32_t height, bool m
 bool enable_normal_buffer();
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source);
 void set_resampler(AuroraSampler sampler) noexcept;
+void set_post_aa(uint32_t mode) noexcept;
 AuroraSampler get_resampler() noexcept;
 Viewport calculate_present_viewport(uint32_t surface_width, uint32_t surface_height, uint32_t content_width,
                                     uint32_t content_height) noexcept;
@@ -74,7 +78,7 @@ struct ResampleUniformBlock {
   uint32_t samplerMode = 0;
   float frameWidth = 0.f;
   float frameHeight = 0.f;
-  uint32_t padding = 0;
+  uint32_t postAa = 0;
 };
 ResampleUniformBlock resample_uniform(uint32_t width, uint32_t height) noexcept;
 void resample(const wgpu::CommandEncoder& encoder, const TextureWithSampler& source,
@@ -89,5 +93,7 @@ size_t load_from_cache(void const* key, size_t keySize, void* value, size_t valu
 void store_to_cache(void const* key, size_t keySize, void const* value, size_t valueSize, void* userdata);
 void cache_prune();
 void cache_shutdown();
+// Entries waiting in memory because another program held the cache database (stored by a helper thread when it is free).
+uint32_t cache_deferred_count();
 
 } // namespace aurora::webgpu

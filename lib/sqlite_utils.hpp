@@ -26,11 +26,15 @@ int exec(sqlite3* db, const char* sql, T callback, char** errmsg = nullptr) {
 
 class Transaction {
 public:
-  Transaction(sqlite3* db, Module& log, bool immediate = false) : m_db(db), m_log(log) {
+  // quietBusy: the caller handles "another program holds the database" itself (busy()), so that isn't logged here.
+  Transaction(sqlite3* db, Module& log, bool immediate = false, bool quietBusy = false) : m_db(db), m_log(log) {
     const auto type = immediate ? "BEGIN IMMEDIATE" : "BEGIN";
     const auto ret = sqlite3_exec(m_db, type, nullptr, nullptr, nullptr);
     if (ret != SQLITE_OK) {
-      m_log.error("Failed to start transaction: {}", sqlite3_errmsg(m_db));
+      m_busy = (ret & 0xFF) == SQLITE_BUSY;
+      if (!(m_busy && quietBusy)) {
+        m_log.error("Failed to start transaction: {}", sqlite3_errmsg(m_db));
+      }
       return;
     }
     m_active = true;
@@ -67,11 +71,14 @@ public:
   }
 
   explicit operator bool() const { return m_active; }
+  // The transaction didn't start because another connection (another program) holds the database's write lock.
+  bool busy() const { return m_busy; }
 
 private:
   sqlite3* m_db = nullptr;
   Module& m_log;
   bool m_active = false;
+  bool m_busy = false;
 };
 
 } // namespace aurora::sqlite

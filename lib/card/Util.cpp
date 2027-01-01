@@ -3,7 +3,12 @@
 #include "../internal.hpp"
 
 namespace aurora::card {
+uint32_t (*g_timeSource)() = nullptr;
+
 uint64_t getGCTime() {
+  if (g_timeSource != nullptr) {
+    return g_timeSource();
+  }
   time_t sysTime, tzDST;
 
   time(&sysTime);

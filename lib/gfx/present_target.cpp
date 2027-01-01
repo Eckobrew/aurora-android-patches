@@ -4,6 +4,7 @@
 #include "frame.hpp"
 #include "render_worker.hpp"
 #include "../webgpu/gpu_prof.hpp"
+#include "../webgpu/gralloc_lock.hpp"
 #include "../internal.hpp"
 #include "../window.hpp"
 
@@ -50,6 +51,8 @@ struct TargetState {
 namespace {
 
 constexpr Module Log{"aurora::gfx::present"};
+std::atomic<uint32_t> g_primaryPresents{0}; // pictures handed to the window, and how many of them had the ImGui overlay
+std::atomic<uint32_t> g_overlayPresents{0};
 std::mutex g_targetsMutex;
 std::unordered_map<PresentTargetId, std::shared_ptr<present::TargetState>> g_targets;
 PresentTargetId g_nextId = 1;
@@ -96,7 +99,9 @@ PresentTargetId create_present_target(PresentTargetDesc&& desc) {
   }
 
   wgpu::SurfaceCapabilities caps;
-  if (desc.surface.GetCapabilities(webgpu::g_adapter, &caps) != wgpu::Status::Success || !caps.formatCount ||
+  const auto capsStatus = desc.surface.GetCapabilities(webgpu::g_adapter, &caps);
+  webgpu::release_gralloc_lock();
+  if (capsStatus != wgpu::Status::Success || !caps.formatCount ||
       !caps.presentModeCount || !caps.alphaModeCount || (caps.usages & desc.usage) != desc.usage ||
       (desc.usage & wgpu::TextureUsage::RenderAttachment) == wgpu::TextureUsage::None) {
     Log.warn("create_present_target: surface is incompatible with the active adapter");
@@ -240,6 +245,11 @@ PresentTargetId xfb_target() noexcept { return g_xfbTarget.load(std::memory_orde
 
 namespace present {
 
+void overlay_counts(uint32_t* all, uint32_t* withOverlay) noexcept {
+  *all = g_primaryPresents.load(std::memory_order_relaxed);
+  *withOverlay = g_overlayPresents.load(std::memory_order_relaxed);
+}
+
 bool is_sdl_xfb() noexcept {
   const auto target = find_target(xfb_target());
   return target && !target->retired.load(std::memory_order_acquire) &&
@@ -306,6 +316,7 @@ void submit(const Request& request) {
         .presentMode = snapshot.presentMode,
     };
     target.surface.Configure(&target.applied);
+    webgpu::release_gralloc_lock();
     target.appliedRevision = snapshot.revision;
     target.dirty = false;
   }
@@ -374,27 +385,24 @@ void submit(const Request& request) {
     pass.SetBindGroup(0, request.rmlBindGroup);
     pass.Draw(3);
   }
+  // (patch 0069) The overlay (ImGui) is drawn in this same pass, after the picture: it used to get a pass of its own
+  // (Load + Store of the whole window), which on a phone's tile GPU is a full trip of the picture through memory every
+  // picture (3 ms of the Adreno 740's frame in the playtest log). The same draws land on the same pixels in the same
+  // order; only the pass boundary is gone. Nothing to draw: nothing is set up.
+  const bool drawOverlay = request.primary && !imgui::is_empty(request.imguiDrawData);
+  if (drawOverlay) {
+    pass.SetViewport(0.f, 0.f, static_cast<float>(width), static_cast<float>(height), 0.f, 1.f);
+    pass.SetScissorRect(0, 0, width, height);
+    imgui::render(pass, request.imguiDrawData);
+  }
   pass.End();
 
-  if (request.primary && request.imguiDrawData) {
-    const wgpu::RenderPassColorAttachment imguiAttachment{
-        .view = view,
-        .loadOp = wgpu::LoadOp::Load,
-        .storeOp = wgpu::StoreOp::Store,
-    };
-    const wgpu::RenderPassDescriptor imguiPassDesc{
-        .label = "ImGui render pass",
-        .colorAttachmentCount = 1,
-        .colorAttachments = &imguiAttachment,
-        .timestampWrites = webgpu::gpu_prof::pass_writes("ImGui"),
-    };
-    const auto imguiPass = encoder.BeginRenderPass(&imguiPassDesc);
-    imguiPass.SetViewport(0.f, 0.f, static_cast<float>(width), static_cast<float>(height), 0.f, 1.f);
-    imguiPass.SetScissorRect(0, 0, width, height);
-    imgui::render(imguiPass, request.imguiDrawData);
-    imguiPass.End();
+  if (request.primary) {
+    g_primaryPresents.fetch_add(1, std::memory_order_relaxed);
+    if (!imgui::is_empty(request.imguiDrawData)) {
+      g_overlayPresents.fetch_add(1, std::memory_order_relaxed);
+    }
   }
-
   const auto bufferLabel = target.label + " command buffer";
   const wgpu::CommandBufferDescriptor bufferDesc{
       .label = bufferLabel.c_str(),
@@ -405,6 +413,9 @@ void submit(const Request& request) {
     webgpu::g_queue.Submit(1, &buffer);
   }
   wgpu::ConvertibleStatus status = wgpu::Status::Error;
+  if (request.primary) {
+    before_present();
+  }
   {
     ZoneScopedN("Present");
     status = target.surface.Present();

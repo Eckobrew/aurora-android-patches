@@ -44,6 +44,8 @@ struct PipelineOptions {
 
 gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout);
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass);
+// Forget what the pass's encoder was last given by GX draws (a pass starts, or another kind of draw ran).
+void reset_draw_state_cache();
 
 void queue_surface(const u8* dlStart, uint32_t dlSize, bool bigEndian) noexcept;
 } // namespace aurora::gx

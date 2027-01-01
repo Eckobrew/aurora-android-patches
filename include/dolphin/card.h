@@ -251,6 +251,9 @@ void CARDDetectDolphin(s32 chan);
 // pass -1 to set both
 void CARDSetBasePath(const char*, s32 chan);
 void CARDSetLoadType(CARDFileType type);
+// Where card timestamps (a new file's modified time, a format's time) come from: seconds since
+// 2000-01-01, local time, as the GameCube's CARD library stamps them from its clock. Null: the PC's clock.
+void CARDSetTimeSource(u32 (*source)(void));
 
 #else
 void CARDInit(void);

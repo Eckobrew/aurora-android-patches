@@ -4,6 +4,7 @@
 #include <atomic>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <cstdint>
 #include <span>
@@ -27,10 +28,21 @@
 #include "../internal.hpp"
 #include "../window.hpp"
 #include "gpu_prof.hpp"
+#include "gralloc_lock.hpp"
+#include "sampler_keeper.hpp"
 
 #ifdef WEBGPU_DAWN
 #include "../dawn/TracyPlatform.hpp"
 #include <dawn/native/DawnNative.h>
+#ifdef _WIN32
+// (patch 0073) what the D3D11 driver offers, for the log
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <dawn/native/D3D11Backend.h>
+#include <d3d11_3.h>
+#include <dxgi1_6.h>
+#endif
 #endif
 
 namespace aurora::webgpu {
@@ -40,6 +52,7 @@ wgpu::Device g_device;
 wgpu::Queue g_queue;
 wgpu::TextureFormat g_efbFormat = wgpu::TextureFormat::RGBA8Unorm;
 wgpu::BackendType g_backendType;
+bool g_singleLevelTextures = false;
 GraphicsConfig g_graphicsConfig;
 TextureWithSampler g_frameBuffer;
 TextureWithSampler g_frameBufferResolved;
@@ -50,6 +63,7 @@ TextureWithSampler g_normalBuffer;
 static wgpu::BindGroupLayout g_CopyBindGroupLayout;
 static std::map<wgpu::TextureFormat, std::array<wgpu::RenderPipeline, 2>> g_CopyPipelines;
 static std::atomic g_Resampler = SAMPLER_BILINEAR;
+static std::atomic<uint32_t> g_postAa{0}; // aurora_set_post_aa
 static wgpu::BindGroupLayout g_ResampleBindGroupLayout;
 static wgpu::RenderPipeline g_ResamplePipeline;
 
@@ -90,6 +104,7 @@ struct Uniforms {
     sampler_mode: u32,
     frame_width: f32,
     frame_height: f32,
+    post_aa: u32,
 };
 
 struct VertexOutput {
@@ -169,11 +184,54 @@ fn sample_area(frag_position: vec4<f32>) -> vec4<f32> {
 
 // END AREA SAMPLER REGION
 
+// FXAA (post-process anti-aliasing): the classic edge-directed blur. Looks at the luma of the four diagonal
+// neighbours, finds the direction of the edge, and averages samples along it; falls back to the shorter blur when
+// the wider one leaves the local luma range. The picture's own texel size is the step.
+fn fxaa_luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+fn fxaa(uv: vec2<f32>) -> vec3<f32> {
+    let px = vec2<f32>(1.0, 1.0) / vec2<f32>(textureDimensions(t));
+    let rgbNW = textureSampleLevel(t, s, uv + vec2<f32>(-1.0, -1.0) * px, 0.0).rgb;
+    let rgbNE = textureSampleLevel(t, s, uv + vec2<f32>(1.0, -1.0) * px, 0.0).rgb;
+    let rgbSW = textureSampleLevel(t, s, uv + vec2<f32>(-1.0, 1.0) * px, 0.0).rgb;
+    let rgbSE = textureSampleLevel(t, s, uv + vec2<f32>(1.0, 1.0) * px, 0.0).rgb;
+    let rgbM = textureSampleLevel(t, s, uv, 0.0).rgb;
+    let lNW = fxaa_luma(rgbNW);
+    let lNE = fxaa_luma(rgbNE);
+    let lSW = fxaa_luma(rgbSW);
+    let lSE = fxaa_luma(rgbSE);
+    let lM = fxaa_luma(rgbM);
+    let lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+    let lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+    if (lMax - lMin < max(0.0312, lMax * 0.125)) {
+        return rgbM; // no edge here
+    }
+    var dir = vec2<f32>(-((lNW + lNE) - (lSW + lSE)), (lNW + lSW) - (lNE + lSE));
+    let dirReduce = max((lNW + lNE + lSW + lSE) * 0.25 * 0.125, 1.0 / 128.0);
+    let rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, vec2<f32>(-8.0, -8.0), vec2<f32>(8.0, 8.0)) * px;
+    let rgbA = 0.5 * (textureSampleLevel(t, s, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
+                      textureSampleLevel(t, s, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
+    let rgbB = rgbA * 0.5 + 0.25 * (textureSampleLevel(t, s, uv + dir * -0.5, 0.0).rgb +
+                                    textureSampleLevel(t, s, uv + dir * 0.5, 0.0).rgb);
+    let lB = fxaa_luma(rgbB);
+    if (lB < lMin || lB > lMax) {
+        return rgbA;
+    }
+    return rgbB;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = textureSample(t, s, in.uv);
     if (uniforms.sampler_mode == 1u) {
         color = sample_area(in.position);
+    }
+    if (uniforms.post_aa == 1u) {
+        let smoothed = fxaa(in.uv);
+        color = vec4<f32>(smoothed, 1.0);
     }
     return vec4(color.rgb, 1.0);
 }
@@ -288,6 +346,8 @@ void set_resampler(AuroraSampler sampler) noexcept {
     return;
   }
 }
+
+void set_post_aa(uint32_t mode) noexcept { g_postAa.store(mode == 1 ? 1u : 0u, std::memory_order_release); }
 
 AuroraSampler get_resampler() noexcept { return g_Resampler; }
 
@@ -624,7 +684,7 @@ wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
       .entryCount = bindGroupEntries.size(),
       .entries = bindGroupEntries.data(),
   };
-  return g_device.CreateBindGroup(&bindGroupDescriptor);
+  return create_bind_group(g_device, bindGroupDescriptor);
 }
 
 ResampleUniformBlock resample_uniform(uint32_t width, uint32_t height) noexcept {
@@ -632,6 +692,7 @@ ResampleUniformBlock resample_uniform(uint32_t width, uint32_t height) noexcept 
       .samplerMode = sampler_mode(g_Resampler.load(std::memory_order_acquire)),
       .frameWidth = static_cast<float>(width),
       .frameHeight = static_cast<float>(height),
+      .postAa = g_postAa.load(std::memory_order_acquire),
   };
 }
 
@@ -660,7 +721,7 @@ void resample(const wgpu::CommandEncoder& encoder, const TextureWithSampler& sou
       .entryCount = bindGroupEntries.size(),
       .entries = bindGroupEntries.data(),
   };
-  const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+  const auto bindGroup = create_bind_group(g_device, bindGroupDescriptor);
 
   const std::array attachments{
       wgpu::RenderPassColorAttachment{
@@ -768,7 +829,15 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   {
     const wgpu::RequestAdapterOptions options{
         .featureLevel = wgpu::FeatureLevel::Compatibility,
-        .powerPreference = wgpu::PowerPreference::HighPerformance,
+        // (patch 0070) AURORA_POWER_PREFERENCE=low: the low-power (integrated) GPU, for tests of an Intel driver on a
+        // PC that also has a discrete GPU.
+        .powerPreference = [] {
+          const char* v = std::getenv("AURORA_POWER_PREFERENCE");
+          return v != nullptr && std::string_view{v} == "low" ? wgpu::PowerPreference::LowPower
+                                                               : wgpu::PowerPreference::HighPerformance;
+        }(),
+        // Patch 0028: aurora_set_gpu_fallback_adapter (testing: a software GPU, e.g. WARP, as a very slow GPU).
+        .forceFallbackAdapter = gpu_prof::fallback_adapter(),
         .backendType = backend,
         .compatibleSurface = startupSurface,
     };
@@ -816,7 +885,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   if (adapterName.IsUndefined()) {
     adapterName = wgpu::StringView("Unknown");
   }
-  if (!allowCpu && g_adapterInfo.adapterType == wgpu::AdapterType::CPU && backend != wgpu::BackendType::Null) {
+  if (!allowCpu && !gpu_prof::fallback_adapter() && g_adapterInfo.adapterType == wgpu::AdapterType::CPU && backend != wgpu::BackendType::Null) {
     Log.warn("Ignoring CPU adapter: {}", adapterName);
     g_adapterInfo = {};
     g_adapter = {};
@@ -878,6 +947,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     g_dualSourceBlendingSupported = false;
     wgpu::SupportedFeatures supportedFeatures;
     g_adapter.GetFeatures(&supportedFeatures);
+    [[maybe_unused]] bool hasImplicitSync = false;
     for (size_t i = 0; i < supportedFeatures.featureCount; ++i) {
       const auto feature = supportedFeatures.features[i];
       if (feature == wgpu::FeatureName::CoreFeaturesAndLimits || feature == wgpu::FeatureName::TextureCompressionBC ||
@@ -901,13 +971,42 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         requiredFeatures.push_back(feature);
       }
 #endif
+#ifdef WEBGPU_DAWN
+      // The device is used from several threads at once (the GX command processor creates textures and
+      // bind groups while the render worker encodes and submits, and the pipeline thread compiles);
+      // without this Dawn's device is not thread-safe.
+      if (feature == wgpu::FeatureName::ImplicitDeviceSynchronization) {
+        requiredFeatures.push_back(feature);
+        hasImplicitSync = true;
+      }
+#endif
     }
+#ifdef WEBGPU_DAWN
+    if (hasImplicitSync) {
+      Log.info("Device: implicit device synchronization on (Dawn calls from several threads)");
+    } else {
+      Log.warn("Device: Dawn has no implicit device synchronization; calls from several threads may race");
+    }
+#endif
     std::string featureList;
     for (auto featureName : requiredFeatures) {
       featureList += "\n  ";
       featureList += magic_enum::enum_name(featureName);
     }
     Log.info("Enabling features: {}", featureList);
+#ifndef TRACY_ENABLE
+    // Patch 0028: timestamp queries also for aurora_set_gpu_timing (not only Tracy).
+    // (patch 0079) Asked for whenever the adapter has it, timing or not: Dawn's shader cache keys include the device's
+    // features, so a run without it (the launcher's shader preparation, test runs) filled the cache with entries a
+    // player's run (timing on) never finds: every pipeline was compiled again at its first start. Only gpu_prof uses
+    // it, and only when timing was asked for (gpu_prof::initialize).
+    if (g_adapter.HasFeature(wgpu::FeatureName::TimestampQuery)) {
+      requiredFeatures.push_back(wgpu::FeatureName::TimestampQuery);
+      if (gpu_prof::requested()) {
+        Log.info("GPU timing: timestamp queries on");
+      }
+    }
+#endif
 #ifdef WEBGPU_DAWN
     wgpu::DawnCacheDeviceDescriptor cacheDescriptor({.nextInChain = nullptr});
     cacheDescriptor.SetDawnLoadCacheDataCallback(
@@ -943,12 +1042,118 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         // https://github.com/TwilitRealm/dusklight/issues/2563
         "use_spirv_reconvergence_mode",
     };
+    // (patch 0070) AURORA_DAWN_TOGGLES="name,-name": extra Dawn device toggles switched on (or, with "-", off) for
+    // this run (tests: a toggle Dawn sets only for one kind of GPU, tried on another). Logged.
+    static std::vector<std::string> extraOn;
+    static std::vector<std::string> extraOff;
+    extraOn.clear();
+    extraOff.clear();
+    if (const char* extra = std::getenv("AURORA_DAWN_TOGGLES")) {
+      std::string_view rest{extra};
+      while (!rest.empty()) {
+        const size_t comma = rest.find(',');
+        std::string_view item = rest.substr(0, comma);
+        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+        const bool off = !item.empty() && item.front() == '-';
+        if (off) {
+          item.remove_prefix(1);
+        }
+        if (!item.empty()) {
+          (off ? extraOff : extraOn).emplace_back(item);
+          Log.info("Dawn toggle from AURORA_DAWN_TOGGLES: {} {}", item, off ? "off" : "on");
+        }
+      }
+    }
+    // (patch 0070) Old Intel GPUs on D3D11 (Dawn refuses D3D12 on gen-7, so Haswell / Broadwell end up here): Dawn
+    // uploads a texture by DRAWING the buffer into each mip level ("use_blit_for_b2t", on by default for D3D11).
+    // A player's HD Graphics 4400 showed the mipmapped ground textures black / flickering (the level-0-only ones
+    // were right), so on Intel + D3D11 the upload goes through D3D11's own copy instead. AURORA_DAWN_TOGGLES naming
+    // use_blit_for_b2t (on or off) wins.
+    if (g_backendType == wgpu::BackendType::D3D11 && g_adapterInfo.vendorID == 0x8086) {
+      const auto named = [](const std::vector<std::string>& v) {
+        return std::find(v.begin(), v.end(), "use_blit_for_b2t") != v.end();
+      };
+      if (!named(extraOn) && !named(extraOff)) {
+        extraOff.emplace_back("use_blit_for_b2t");
+        Log.info("Intel GPU on D3D11: texture uploads without Dawn's draw-based copy (use_blit_for_b2t off)");
+      }
+    }
+    // (patch 0071) The same player's HD Graphics 4400 still drew the mipmapped ground black and flickering with
+    // use_blit_for_b2t off (0.8.8), while every texture that has only its full-size level was right. So on Intel +
+    // D3D11 a texture is made with its full-size level only: the GPU never samples a smaller level (far-away ground
+    // shimmers a little more, as without mipmaps). AURORA_TEXTURE_MIPS=keep: as before; =single: on any GPU (tests).
+    {
+      const char* mipsEnv = std::getenv("AURORA_TEXTURE_MIPS");
+      const std::string_view mipsMode = mipsEnv != nullptr ? std::string_view{mipsEnv} : std::string_view{};
+      g_singleLevelTextures = mipsMode == "single" ||
+                              (mipsMode != "keep" && g_backendType == wgpu::BackendType::D3D11 && g_adapterInfo.vendorID == 0x8086);
+      if (g_singleLevelTextures) {
+        Log.info("Textures with their full-size level only ({})",
+                 mipsMode == "single" ? "AURORA_TEXTURE_MIPS=single" : "Intel GPU on D3D11; AURORA_TEXTURE_MIPS=keep turns it off");
+      }
+    }
+    // (patch 0073) The same player's HD Graphics 4400 (driver 20.19.15.5058) still showed single pictures with the
+    // floor drawn from another draw's data (water texture / flat-coloured screen-wide triangles) after 0070 + 0071.
+    // Every frame's vertices, uniforms, indices and texture data reach the GPU through one large mapped "staging"
+    // buffer. On a shared-memory GPU (every Intel chip) Dawn makes that buffer a D3D11 DEFAULT buffer mapped
+    // directly ("map on default buffers", a D3D11.3 feature from 2015 that old drivers implement and games hardly
+    // use); elsewhere it is a classic D3D11 STAGING buffer, the way every D3D11 game of that GPU's time uploads.
+    // So on Intel + D3D11 with an old driver (Intel's numbering before 2021: the third number below 100) the
+    // classic STAGING buffers are used ("d3d11_disable_map_on_default_buffers"). Not proven on such a GPU (none
+    // here); chosen as the one Dawn path in this area that differs between the player's PC and the ones that
+    // draw right. AURORA_INTEL_D3D11_FIX=on: on any D3D11 GPU (tests), =off: never; AURORA_DAWN_TOGGLES naming
+    // the toggle wins.
+    if (g_backendType == wgpu::BackendType::D3D11) {
+      const char* fixEnv = std::getenv("AURORA_INTEL_D3D11_FIX");
+      const std::string_view fixMode = fixEnv != nullptr ? std::string_view{fixEnv} : std::string_view{};
+      // "D3D11 driver version 20.19.15.5058": the third number (15 here; 100 or more since Intel's 2021 drivers).
+      std::string_view desc{g_adapterInfo.description.data, g_adapterInfo.description.length};
+      int third = -1;
+      if (const size_t at = desc.find("version "); at != std::string_view::npos) {
+        std::string_view v = desc.substr(at + 8);
+        for (int part = 0; part < 2; ++part) {
+          const size_t dot = v.find('.');
+          v = dot == std::string_view::npos ? std::string_view{} : v.substr(dot + 1);
+        }
+        if (!v.empty() && v.front() >= '0' && v.front() <= '9') {
+          third = 0;
+          for (size_t i = 0; i < v.size() && v[i] >= '0' && v[i] <= '9' && third < 100000; ++i) {
+            third = third * 10 + (v[i] - '0');
+          }
+        }
+      }
+      const bool oldIntelDriver = g_adapterInfo.vendorID == 0x8086 && (third < 0 || third < 100);
+      const bool apply = fixMode == "on" || (fixMode != "off" && oldIntelDriver);
+      const auto named = [](const std::vector<std::string>& v) {
+        return std::find(v.begin(), v.end(), "d3d11_disable_map_on_default_buffers") != v.end();
+      };
+      if (apply && !named(extraOn) && !named(extraOff)) {
+        extraOn.emplace_back("d3d11_disable_map_on_default_buffers");
+        Log.info("Intel D3D11 workaround: per-frame data through classic D3D11 staging buffers "
+                 "(d3d11_disable_map_on_default_buffers; {}; AURORA_INTEL_D3D11_FIX=off turns it off)",
+                 fixMode == "on" ? std::string{"AURORA_INTEL_D3D11_FIX=on"}
+                                 : fmt::format("old Intel driver, {}", third < 0 ? "version not read" : desc));
+      } else if (g_adapterInfo.vendorID == 0x8086) {
+        Log.info("Intel D3D11 workaround: not used ({})",
+                 fixMode == "off" ? "AURORA_INTEL_D3D11_FIX=off"
+                 : apply          ? "AURORA_DAWN_TOGGLES names the toggle"
+                                  : "driver from 2021 or later");
+      }
+    }
+    std::vector<const char*> enabledList(enableToggles.begin(), enableToggles.end());
+    std::vector<const char*> disabledList(disableToggles.begin(), disableToggles.end());
+    for (const auto& t : extraOn) {
+      enabledList.push_back(t.c_str());
+    }
+    for (const auto& t : extraOff) {
+      disabledList.push_back(t.c_str());
+    }
     wgpu::DawnTogglesDescriptor togglesDescriptor(wgpu::DawnTogglesDescriptor::Init{
         .nextInChain = &cacheDescriptor,
-        .enabledToggleCount = enableToggles.size(),
-        .enabledToggles = enableToggles.data(),
-        .disabledToggleCount = disableToggles.size(),
-        .disabledToggles = disableToggles.data(),
+        .enabledToggleCount = enabledList.size(),
+        .enabledToggles = enabledList.data(),
+        .disabledToggleCount = disabledList.size(),
+        .disabledToggles = disabledList.data(),
     });
 #endif
     wgpu::DeviceDescriptor deviceDescriptor({
@@ -994,13 +1199,52 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
       return false;
     }
     g_device.SetLoggingCallback(wgpu_log);
+#if defined(_WIN32) && defined(WEBGPU_DAWN)
+    // (patch 0073) On D3D11: the driver's answers Dawn chooses its buffer paths by, and the toggles in force, so a
+    // player's log tells which paths an old driver takes (reading only).
+    if (g_backendType == wgpu::BackendType::D3D11) {
+      if (auto d3d = dawn::native::d3d11::GetD3D11Device(g_device.Get())) {
+        D3D11_FEATURE_DATA_D3D11_OPTIONS o0{};
+        D3D11_FEATURE_DATA_D3D11_OPTIONS1 o1{};
+        D3D11_FEATURE_DATA_D3D11_OPTIONS2 o2{};
+        const bool h0 = SUCCEEDED(d3d->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o0, sizeof(o0)));
+        const bool h1 = SUCCEEDED(d3d->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &o1, sizeof(o1)));
+        const bool h2 = SUCCEEDED(d3d->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &o2, sizeof(o2)));
+        const auto yn = [](bool known, BOOL v) { return known ? (v ? "yes" : "no") : "?"; };
+        std::string fences = "?";
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+        Microsoft::WRL::ComPtr<IDXGIAdapter> dxgiAdapter;
+        Microsoft::WRL::ComPtr<IDXGIAdapter4> adapter4;
+        DXGI_ADAPTER_DESC3 desc3{};
+        if (SUCCEEDED(d3d.As(&dxgiDevice)) && SUCCEEDED(dxgiDevice->GetAdapter(&dxgiAdapter)) &&
+            SUCCEEDED(dxgiAdapter.As(&adapter4)) && SUCCEEDED(adapter4->GetDesc3(&desc3))) {
+          fences = fmt::format("monitored {}, non-monitored {}",
+                               (desc3.Flags & DXGI_ADAPTER_FLAG3_SUPPORT_MONITORED_FENCES) ? "yes" : "no",
+                               (desc3.Flags & DXGI_ADAPTER_FLAG3_SUPPORT_NON_MONITORED_FENCES) ? "yes" : "no");
+        }
+        Log.info("D3D11 driver: feature level {:x}, shared memory (UMA) {}, map on default buffers {}, "
+                 "constant buffer offsetting {}, partial updates {}, fences: {}",
+                 static_cast<unsigned>(d3d->GetFeatureLevel()), yn(h2, o2.UnifiedMemoryArchitecture),
+                 yn(h1, o1.MapOnDefaultBuffers), yn(h0, o0.ConstantBufferOffsetting),
+                 yn(h0, o0.ConstantBufferPartialUpdate), fences);
+      }
+      std::string used;
+      for (const char* t : dawn::native::GetTogglesUsed(g_device.Get())) {
+        used += used.empty() ? "" : ", ";
+        used += t;
+      }
+      Log.info("Dawn toggles in use: {}", used);
+    }
+#endif
   }
   g_queue = g_device.GetQueue();
 
   g_efbFormat = wgpu::TextureFormat::RGBA8Unorm;
   if (startupSurface) {
     wgpu::SurfaceCapabilities caps;
-    if (startupSurface.GetCapabilities(g_adapter, &caps) != wgpu::Status::Success || !caps.formatCount ||
+    const auto capsStatus = startupSurface.GetCapabilities(g_adapter, &caps);
+    release_gralloc_lock();
+    if (capsStatus != wgpu::Status::Success || !caps.formatCount ||
         !caps.presentModeCount) {
       return false;
     }
@@ -1050,6 +1294,8 @@ void shutdown() {
   g_depthBuffer = {};
   g_normalBuffer = {};
   g_graphicsConfig.normalBuffer = false;
+  Log.info("Sampler keeper: {} sampler sets kept", sampler_keeper_count());
+  shutdown_sampler_keeper();
   g_queue = {};
   g_device = {};
   g_adapter = {};

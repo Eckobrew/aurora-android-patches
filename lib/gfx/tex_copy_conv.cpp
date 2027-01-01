@@ -6,6 +6,7 @@
 #include "../gx/gx.hpp"
 #include "../webgpu/gpu.hpp"
 #include "../webgpu/gpu_prof.hpp"
+#include "../webgpu/sampler_keeper.hpp"
 #include "texture.hpp"
 #include "../gx/gx_fmt.hpp"
 #include "efb_wgsl.hpp"
@@ -662,7 +663,7 @@ static void execute(const wgpu::CommandEncoder& cmd, const ConvRequest& req, con
         .entryCount = bindGroupEntries.size(),
         .entries = bindGroupEntries.data(),
     };
-    bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+    bindGroup = webgpu::create_bind_group(g_device, bindGroupDescriptor);
   }
 
   const std::array colorAttachments{

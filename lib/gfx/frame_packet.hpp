@@ -135,6 +135,32 @@ struct RenderPass {
 };
 
 inline void finalize_render_target_layout(RenderTargetLayout& layout) noexcept {
+  // (patch 0042) The key is a hash of the layout's attachment count, each attachment's semantic and format, the
+  // depth format and the sample count. A draw asks for it twice (the draw cache and the pipeline lookup) and the
+  // answer rarely changes, so the last one is kept per thread and given back when those fields are the same.
+  struct Sig {
+    uint32_t count;
+    uint32_t depth;
+    uint32_t samples;
+    std::array<ColorAttachmentSemantic, MaxColorAttachments> semantic;
+    std::array<wgpu::TextureFormat, MaxColorAttachments> format;
+  };
+  thread_local Sig lastSig{};
+  thread_local uint64_t lastKey = 0;
+  thread_local bool lastValid = false;
+  Sig sig{layout.colorAttachmentCount, static_cast<uint32_t>(layout.depthStencilFormat), layout.sampleCount, {}, {}};
+  for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
+    sig.semantic[i] = layout.colorAttachments[i].semantic;
+    sig.format[i] = layout.colorAttachments[i].format;
+  }
+  bool same = lastValid && lastSig.count == sig.count && lastSig.depth == sig.depth && lastSig.samples == sig.samples;
+  for (uint32_t i = 0; same && i < layout.colorAttachmentCount; ++i) {
+    same = lastSig.semantic[i] == sig.semantic[i] && lastSig.format[i] == sig.format[i];
+  }
+  if (same) {
+    layout.key = lastKey;
+    return;
+  }
   Hasher hasher{};
   hasher.update(layout.colorAttachmentCount);
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
@@ -144,6 +170,9 @@ inline void finalize_render_target_layout(RenderTargetLayout& layout) noexcept {
   hasher.update(static_cast<uint32_t>(layout.depthStencilFormat));
   hasher.update(layout.sampleCount);
   layout.key = hasher.digest();
+  lastSig = sig;
+  lastKey = layout.key;
+  lastValid = true;
 }
 
 inline RenderTargetLayout RenderPass::target_layout() const noexcept {

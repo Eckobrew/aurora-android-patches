@@ -5,9 +5,12 @@
 #include "__gx.h"
 #include "gx.hpp"
 #include "../../window.hpp"
+#include "../../gfx/efb.hpp"
+#include "../../gfx/recording.hpp" // AuroraGetFrameBufferUse
 
 #include "../../gfx/readback/readback.hpp"
 #include "../../gx/fifo.hpp"
+#include "../../gx/command_processor.hpp" // AuroraRestoreGXState
 #include "../../gx/readback.hpp"
 
 static void GXWriteString(const char* label) {
@@ -36,6 +39,12 @@ void GXInsertDebugMarker(const char* label) {
 
 void AuroraSetViewportPolicy(AuroraViewportPolicy policy) { aurora::gx::set_viewport_policy(policy); }
 
+void AuroraSetWidescreen(float aspect) {
+  if (aurora::gfx::efb::set_wide_aspect(aspect)) {
+    aurora::window::notify_frame_buffer_change();
+  }
+}
+
 void AuroraGetRenderSize(u32* width, u32* height) {
   const auto windowSize = aurora::window::get_window_size();
   if (width != nullptr) {
@@ -55,6 +64,70 @@ void AuroraSetDrawsBlocking(bool blocking) {
   GX_WRITE_AURORA(GX_AURORA_SET_DRAWS_BLOCKING);
   GX_WRITE_U8(blocking);
 }
+
+void AuroraSetCommandTap(AuroraCommandTap tap) { aurora::gx::fifo::set_command_tap(tap); }
+
+void AuroraSetCalledListTap(AuroraCalledListTap tap) { aurora::gx::fifo::set_called_list_tap(tap); }
+
+void AuroraSetCalledListReplay(const AuroraCalledList* lists, u32 count) {
+  aurora::gx::fifo::set_called_list_replay(lists, count);
+}
+
+void AuroraSetViewOverride(const AuroraViewOverride* override) { aurora::gx::set_view_override(override); }
+
+f32 AuroraGetViewOverrideFovY(void) { return aurora::gx::view_override_fov_y(); }
+
+u32 AuroraGetViewOverrideProjections(AuroraViewProjection* out, u32 max) {
+  return aurora::gx::view_override_projections(out, max);
+}
+
+void* AuroraSaveGXState(void) {
+  aurora::gx::fifo::drain();
+  return new aurora::gx::GXState(aurora::gx::g_gxState);
+}
+
+void AuroraRestoreGXState(void* saved) {
+  if (saved == nullptr) {
+    return;
+  }
+  aurora::gx::fifo::drain();
+  auto* state = static_cast<aurora::gx::GXState*>(saved);
+  auto copies = std::move(aurora::gx::g_gxState.copyTextures); // (the newest EFB copies stay)
+  aurora::gx::g_gxState = *state;
+  aurora::gx::g_gxState.copyTextures = std::move(copies);
+  aurora::gx::g_gxState.dirty = aurora::gx::DirtyAll;
+  aurora::gx::g_gxState.clearVtxSizeCache();
+  // The saved state's vertex arrays point into the frame it was saved in: uploaded again when next used. What
+  // this frame has uploaded so far stays known, so a picture drawn after a replay of it doesn't fill the frame's
+  // buffers twice (in-between pictures).
+  for (auto& array : aurora::gx::g_gxState.arrays) {
+    array.cachedRange = {};
+  }
+  aurora::gx::fifo::clear_draw_cache(true);
+  delete state;
+}
+
+void AuroraInterpSetMode(AuroraInterpMode mode, f32 blend) {
+  aurora::gx::fifo::drain();
+  aurora::gx::interp_set_mode(mode, blend);
+  // No transforms reused from before the switch. (The vertex arrays uploaded in this frame stay known: a picture
+  // drawn again in the same frame uses them again instead of filling the frame's buffers twice.)
+  aurora::gx::g_gxState.dirty = aurora::gx::DirtyAll;
+}
+
+GXBool AuroraPresentPicture(void) { return aurora::gfx::present_extra_picture() ? GX_TRUE : GX_FALSE; }
+
+f32 AuroraGetFrameBufferUse(void) {
+  aurora::gx::fifo::drain();
+  return aurora::gfx::frame_buffer_use();
+}
+
+void AuroraInterpGetInfo(AuroraInterpInfo* out) {
+  aurora::gx::fifo::drain();
+  aurora::gx::interp_info(out);
+}
+
+void AuroraInterpGetReplayCounts(u32* blended, u32* plain) { aurora::gx::interp_replay_counts(blended, plain); }
 
 void GXSetViewportRender(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz) {
   GX_WRITE_AURORA(GX_AURORA_LOAD_VIEWPORT_RENDER);
@@ -141,6 +214,10 @@ GXBool AuroraReadbackCaptureCopies(AuroraReadbackStream stream, const AuroraRead
 
 GXBool AuroraReadbackCaptureColor(AuroraReadbackStream stream, u64 key, u32* width, u32* height) {
   return aurora::gfx::readback::capture_color(stream, key, width, height) ? GX_TRUE : GX_FALSE;
+}
+
+GXBool AuroraReadbackCaptureColorInStream(AuroraReadbackStream stream, u64 key) {
+  return aurora::gx::readback::capture_color_in_stream(stream, key);
 }
 
 GXBool AuroraReadbackGet(AuroraReadbackStream stream, AuroraReadbackDest* dests, u32 count) {

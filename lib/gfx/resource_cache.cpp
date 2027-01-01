@@ -3,9 +3,11 @@
 #include "frame.hpp"
 #include "hash.hpp"
 #include "../webgpu/gpu.hpp"
+#include "../webgpu/sampler_keeper.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 
 #include <absl/container/flat_hash_map.h>
@@ -39,8 +41,16 @@ struct CachedBindGroup {
   uint32_t lastUsedFrame = 0;
 };
 
-constexpr uint32_t BindGroupCacheRetainFrames = 32;
+constexpr uint32_t BindGroupCacheRetainFramesDefault = 32;
 constexpr uint32_t BindGroupCacheSweepPeriod = 16;
+// (patch 0065) test only: XD_TEX_STRESS_BG_RETAIN=<frames> (a bind group must be kept at least a few frames: the picture replays use them)
+uint32_t bind_group_retain_frames() {
+  static const uint32_t v = [] {
+    const char* e = std::getenv("XD_TEX_STRESS_BG_RETAIN");
+    return (e != nullptr && e[0] != 0) ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : BindGroupCacheRetainFramesDefault;
+  }();
+  return v;
+}
 
 absl::flat_hash_map<BindGroupRef, CachedBindGroup> g_cachedBindGroups;
 absl::flat_hash_map<SamplerRef, wgpu::Sampler> g_cachedSamplers;
@@ -65,7 +75,7 @@ void expire_cached_bind_groups() {
 
   ZoneScoped;
   for (auto it = g_cachedBindGroups.begin(); it != g_cachedBindGroups.end();) {
-    if (frameIndex - it->second.lastUsedFrame > BindGroupCacheRetainFrames) {
+    if (frameIndex - it->second.lastUsedFrame > bind_group_retain_frames()) {
       g_cachedBindGroups.erase(it++);
     } else {
       ++it;
@@ -87,6 +97,9 @@ BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor) {
   const auto it = g_cachedBindGroups.find(id);
   if (it == g_cachedBindGroups.end()) {
     auto bindGroup = wgpu::BindGroup::Acquire(wgpuDeviceCreateBindGroup(webgpu::g_device.Get(), &descriptor));
+    if (const size_t kept = webgpu::keep_sampler_set(webgpu::g_device, descriptor); kept >= 256 && (kept & (kept - 1)) == 0) {
+      Log.info("Sampler keeper: {} sampler sets kept", kept);
+    }
     g_cachedBindGroups.emplace(id, CachedBindGroup{
                                        .bindGroup = std::move(bindGroup),
                                        .lastUsedFrame = current_frame(),

@@ -284,6 +284,7 @@ public:
   [[nodiscard]] const uint8_t* data() const noexcept { return m_data; }
   [[nodiscard]] size_t size() const noexcept { return m_length; }
   [[nodiscard]] bool empty() const noexcept { return m_length == 0; }
+  [[nodiscard]] size_t capacity() const noexcept { return m_capacity; }
 
   void append(const void* data, size_t size) {
     resize(m_length + size, false);
@@ -294,6 +295,15 @@ public:
   template <typename T>
   void append(const T& obj) {
     append(&obj, sizeof(T));
+  }
+
+  // (patch 0040) Makes room for `size` more bytes and returns where they go: the caller writes them, no
+  // per-value capacity check or copy call.
+  uint8_t* extend(size_t size) {
+    resize(m_length + size, false);
+    uint8_t* out = m_data + m_length;
+    m_length += size;
+    return out;
   }
 
   void append_zeroes(size_t size) {

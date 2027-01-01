@@ -6,11 +6,14 @@
 #include "../webgpu/gpu.hpp"
 #include "../internal.hpp"
 #include "../window.hpp"
+#include "../gfx/efb.hpp"
 #include "../gfx/resources.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/resource_cache.hpp"
 #include "../gfx/texture.hpp"
+#include "../gfx/hash.hpp" // in-between pictures
 #include "gx_fmt.hpp"
+#include "vertex_fetch_check.hpp"
 
 #include <absl/container/flat_hash_map.h>
 #include <tracy/Tracy.hpp>
@@ -235,27 +238,99 @@ Vec2<uint32_t> logical_fb_size() noexcept {
   return gfx::is_offscreen() ? gfx::get_render_target_size() : vi::configured_fb_size();
 }
 
+WideMap wide_map() noexcept {
+  WideMap map;
+  if (gfx::efb::wide_aspect() == 0.f || g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE || gfx::is_offscreen()) {
+    return map;
+  }
+  const auto [logicalFbWidth, logicalFbHeight] = logical_fb_size();
+  const auto [targetWidth, targetHeight] = gfx::get_render_target_display_size();
+  if (logicalFbWidth == 0 || logicalFbHeight == 0 || targetWidth == 0 || targetHeight == 0) {
+    return map;
+  }
+  map.logicalWidth = static_cast<float>(logicalFbWidth);
+  map.targetWidth = static_cast<float>(targetWidth);
+  map.scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
+  map.scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
+  // Only wider than the logical picture (a rounding pixel doesn't count).
+  map.on = map.scaleX > map.scaleY * 1.01f;
+  map.projScale = map.on ? map.scaleY / map.scaleX : 1.f;
+  return map;
+}
+
+bool g_wideStretchDraw = false;
+
+float wide_projection_shift() noexcept {
+  const auto map = wide_map();
+  if (!map.on || g_wideStretchDraw || !map.full_width(g_gxState.logicalViewport.left, g_gxState.logicalViewport.width)) {
+    return 0.f;
+  }
+  return map.edge_shift_ndc();
+}
+
+float wide_projection_scale() noexcept {
+  const auto map = wide_map();
+  if (!map.on || g_wideStretchDraw || !map.full_width(g_gxState.logicalViewport.left, g_gxState.logicalViewport.width)) {
+    return 1.f;
+  }
+  return map.projScale;
+}
+
+// A mapped viewport lies on whole pixels, the same pixels map_logical_scissor takes (floor / ceil). With a scale
+// that is not a whole number (the window's own size, e.g. 919 lines for the GameCube's 480) a sub-viewport such as
+// XD's 384x384 shadow map came out with fractional edges: the scissor, the clear and the copy took the whole
+// pixels around it, so the copy's last row and column held only the clear colour, and the ground that samples the
+// copy past its footprint (clamped to its edge) turned black. The small tolerance keeps exact scales (every whole
+// scale, 720 / 900 / 960 lines) exactly as they were.
+gfx::Viewport snap_viewport(const gfx::Viewport& v) noexcept {
+  constexpr float tolerance = 1e-3f;
+  const float left = std::floor(v.left + tolerance);
+  const float top = std::floor(v.top + tolerance);
+  const float right = std::ceil(v.left + v.width - tolerance);
+  const float bottom = std::ceil(v.top + v.height - tolerance);
+  return {
+      .left = left,
+      .top = top,
+      .width = std::max(right - left, 1.f),
+      .height = std::max(bottom - top, 1.f),
+      .znear = v.znear,
+      .zfar = v.zfar,
+  };
+}
+
 gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept {
   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
     return logicalViewport;
   }
 
   const auto [logicalFbWidth, logicalFbHeight] = logical_fb_size();
-  const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
+  // Scaled by the displayed part: the EFB's hidden lines below it continue at the same scale.
+  const auto [targetWidth, targetHeight] = gfx::get_render_target_display_size();
   if (logicalFbWidth == 0 || logicalFbHeight == 0 || targetWidth == 0 || targetHeight == 0) {
     return logicalViewport;
+  }
+  if (const auto wide = wide_map(); wide.on && !wide.full_width(logicalViewport.left, logicalViewport.width)) {
+    // Widescreen, a sub-viewport: its 4:3 place in the centred 4:3 area (see WideMap).
+    return snap_viewport({
+        .left = wide.map_x(logicalViewport.left),
+        .top = logicalViewport.top * wide.scaleY,
+        .width = logicalViewport.width * wide.scaleY,
+        .height = logicalViewport.height * wide.scaleY,
+        .znear = logicalViewport.znear,
+        .zfar = logicalViewport.zfar,
+    });
   }
 
   const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
   const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
-  return {
+  return snap_viewport({
       .left = logicalViewport.left * scaleX,
       .top = logicalViewport.top * scaleY,
       .width = logicalViewport.width * scaleX,
       .height = logicalViewport.height * scaleY,
       .znear = logicalViewport.znear,
       .zfar = logicalViewport.zfar,
-  };
+  });
 }
 
 gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept {
@@ -264,23 +339,38 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept 
   }
 
   const auto [logicalFbWidth, logicalFbHeight] = logical_fb_size();
+  // Scaled by the displayed part, clamped to the whole target: the EFB's hidden lines below the display
+  // are drawn into and copied from like the rest (the hardware's EFB has 528 lines).
+  const auto [displayWidth, displayHeight] = gfx::get_render_target_display_size();
   const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
-  if (logicalFbWidth == 0 || logicalFbHeight == 0 || targetWidth == 0 || targetHeight == 0) {
+  if (logicalFbWidth == 0 || logicalFbHeight == 0 || displayWidth == 0 || displayHeight == 0) {
     return logicalScissor;
   }
 
-  const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
-  const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
+  const float scaleX = static_cast<float>(displayWidth) / static_cast<float>(logicalFbWidth);
+  const float scaleY = static_cast<float>(displayHeight) / static_cast<float>(logicalFbHeight);
 
   const float left = static_cast<float>(logicalScissor.x) * scaleX;
   const float top = static_cast<float>(logicalScissor.y) * scaleY;
   const float right = static_cast<float>(logicalScissor.x + logicalScissor.width) * scaleX;
   const float bottom = static_cast<float>(logicalScissor.y + logicalScissor.height) * scaleY;
+  // Widescreen: a rectangle across the whole picture reaches the EFB's borders (as full-width viewports do);
+  // a narrower one keeps its 4:3 place, like a sub-viewport (pictures drawn there for copying line up).
+  const auto wide = wide_map();
+  const bool wideFull = wide.full_width(static_cast<float>(logicalScissor.x), static_cast<float>(logicalScissor.width));
+  const auto wideEdge = [&](int32_t x, float plain) {
+    if (!wide.on || wideFull) {
+      return plain;
+    }
+    return wide.map_x(static_cast<float>(x));
+  };
+  const float leftEdge = wideEdge(logicalScissor.x, left);
+  const float rightEdge = wideEdge(logicalScissor.x + logicalScissor.width, right);
 
-  const auto mappedLeft = std::clamp(static_cast<int32_t>(std::floor(left)), 0, static_cast<int32_t>(targetWidth));
+  const auto mappedLeft = std::clamp(static_cast<int32_t>(std::floor(leftEdge)), 0, static_cast<int32_t>(targetWidth));
   const auto mappedTop = std::clamp(static_cast<int32_t>(std::floor(top)), 0, static_cast<int32_t>(targetHeight));
   const auto mappedRight =
-      std::clamp(static_cast<int32_t>(std::ceil(right)), mappedLeft, static_cast<int32_t>(targetWidth));
+      std::clamp(static_cast<int32_t>(std::ceil(rightEdge)), mappedLeft, static_cast<int32_t>(targetWidth));
   const auto mappedBottom =
       std::clamp(static_cast<int32_t>(std::ceil(bottom)), mappedTop, static_cast<int32_t>(targetHeight));
 
@@ -321,6 +411,49 @@ void set_render_scissor(const gfx::ClipRect& scissor) noexcept {
 }
 
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept { return g_gxState.textures[static_cast<size_t>(id)]; }
+
+// Widescreen, wide EFB copies (gx.hpp).
+static bool samples_wide_copy(u32 map) noexcept {
+  const u32 id = map & 0xFF;
+  if (id == GX_TEXMAP_NULL || (map & 0x100) != 0 || id >= MaxTextures) {
+    return false;
+  }
+  const void* data = g_gxState.loadedTextures[id].data;
+  if (data == nullptr) {
+    return false;
+  }
+  const auto* copy = live_copy(data);
+  return copy != nullptr && copy->wideUvScale > 0.f;
+}
+
+bool wide_copy_stretch_draw() noexcept {
+  const auto& state = g_gxState;
+  if (gfx::efb::wide_aspect() == 0.f || state.projType != GX_ORTHOGRAPHIC) {
+    return false;
+  }
+  if (const auto wide = wide_map(); !wide.on || !wide.full_width(state.logicalViewport.left, state.logicalViewport.width)) {
+    return false;
+  }
+  for (u32 i = 0; i < state.numTevStages; ++i) {
+    if (samples_wide_copy(state.tevStages[i].texMapId)) {
+      return true;
+    }
+  }
+  for (u32 i = 0; i < state.numIndStages; ++i) {
+    if (samples_wide_copy(state.indStages[i].texMapId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+float wide_copy_uv_scale(const void* data) noexcept {
+  if (gfx::efb::wide_aspect() == 0.f || g_wideStretchDraw || data == nullptr) {
+    return 0.f;
+  }
+  const auto* copy = live_copy(data);
+  return copy != nullptr ? copy->wideUvScale : 0.f;
+}
 
 wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout,
                                     const PipelineOptions& options, ArrayRef<wgpu::VertexBufferLayout> vtxBuffers,
@@ -602,6 +735,7 @@ void initialize() noexcept {
     };
     sPipelineLayout = g_device.CreatePipelineLayout(&desc);
   }
+  vertex_fetch::initialize(); // (patch 0074) before any GX shader is made
 }
 
 void shutdown() noexcept {
@@ -614,4 +748,565 @@ void shutdown() noexcept {
   g_gxState.loadedTluts.fill({});
   texture::shutdown();
 }
+
+namespace {
+// Set between frames (after the command stream has been processed), read while processing.
+AuroraViewOverride s_viewOverride{};
+Mat3x4<float> s_overrideView{};
+std::atomic<float> s_overrideFovY{0.f};
+// The perspective projections over a large viewport seen since the override was set, in order of first use.
+constexpr u32 MaxOverrideProjections = 16;
+std::array<AuroraViewProjection, MaxOverrideProjections> s_projections{};
+u32 s_projectionCount = 0;
+u32 s_drawCount = 0;
+
+bool same_projection(const Mat4x4<float>& p, const f32 (&q)[4][4]) noexcept {
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      const float a = p[r][c], b = q[r][c];
+      if (std::fabs(a - b) > 1e-5f * std::max(1.f, std::max(std::fabs(a), std::fabs(b)))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Whether the current draw is one the camera applies to: perspective over a large viewport and, with sceneOnly,
+// the scene's own projection (games draw on-screen displays with perspective layers of their own too).
+bool is_scene_draw() noexcept {
+  if (g_gxState.projType != GX_PERSPECTIVE || g_gxState.logicalViewport.width < s_viewOverride.minViewportWidth) {
+    return false;
+  }
+  if (s_viewOverride.sceneOnly && s_viewOverride.sceneFirst) {
+    return s_projectionCount > 0 && same_projection(g_gxState.proj, s_projections[0].proj);
+  }
+  return !s_viewOverride.sceneOnly || same_projection(g_gxState.proj, s_viewOverride.sceneProj);
+}
+} // namespace
+
+void set_view_override(const AuroraViewOverride* override) noexcept {
+  s_viewOverride = override != nullptr ? *override : AuroraViewOverride{};
+  if (override != nullptr) {
+    const auto& v = override->view;
+    s_overrideView = {{v[0][0], v[0][1], v[0][2], v[0][3]},
+                      {v[1][0], v[1][1], v[1][2], v[1][3]},
+                      {v[2][0], v[2][1], v[2][2], v[2][3]}};
+  }
+  s_projectionCount = 0;
+  s_drawCount = 0;
+}
+
+float view_override_fov_y() noexcept { return s_overrideFovY.load(std::memory_order_relaxed); }
+
+u32 view_override_projections(AuroraViewProjection* out, u32 max) noexcept {
+  const u32 n = std::min(max, s_projectionCount);
+  for (u32 i = 0; i < n; ++i) {
+    out[i] = s_projections[i];
+  }
+  return s_projectionCount;
+}
+
+const Mat3x4<float>* view_override_for_draw(float* zoom) noexcept {
+  if (!s_viewOverride.active || !is_scene_draw()) {
+    return nullptr;
+  }
+  const float p11 = g_gxState.proj.m1[1];
+  if (p11 > 0.f) {
+    s_overrideFovY.store(2.f * std::atan(1.f / p11) * 57.2957795f, std::memory_order_relaxed);
+  }
+  *zoom = s_viewOverride.zoom > 0.f ? s_viewOverride.zoom : 1.f;
+  if (s_viewOverride.targetFovY > 0.f && p11 > 0.f) {
+    *zoom = 1.f / (p11 * std::tan(s_viewOverride.targetFovY * 0.5f * 0.0174532925f));
+  }
+  return &s_overrideView;
+}
+
+std::atomic<bool> g_skipDraws{false};
+
+bool view_override_hides_draw() noexcept {
+  const auto& state = g_gxState;
+  if (!s_viewOverride.active) {
+    return false;
+  }
+  const u32 order = s_drawCount++;
+  const bool large = state.logicalViewport.width >= s_viewOverride.minViewportWidth;
+  if (large && state.projType == GX_PERSPECTIVE) {
+    u32 i = 0;
+    for (; i < s_projectionCount; ++i) {
+      if (same_projection(state.proj, s_projections[i].proj)) {
+        break;
+      }
+    }
+    if (i == s_projectionCount && i < MaxOverrideProjections) {
+      auto& p = s_projections[s_projectionCount++];
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+          p.proj[r][c] = state.proj[r][c];
+        }
+      }
+      p.draws = 0;
+      p.firstDraw = order;
+    }
+    if (i < MaxOverrideProjections) {
+      s_projections[i].draws++;
+    }
+  }
+  // 2D to hide: orthographic, or another perspective layer than the scene's, sampling a texture that isn't an EFB
+  // copy, over a large viewport.
+  if (!s_viewOverride.hide2D || !large || (state.projType == GX_PERSPECTIVE && is_scene_draw())) {
+    return false;
+  }
+  for (u32 i = 0; i < state.numTevStages; ++i) {
+    const auto map = state.tevStages[i].texMapId;
+    if ((map & 0xFF) == GX_TEXMAP_NULL || (map & 0x100) != 0 || (map & 0xFF) >= MaxTextures) {
+      continue;
+    }
+    const void* data = state.loadedTextures[map & 0xFF].data;
+    if (data != nullptr && live_copy(data) == nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ── In-between pictures (AuroraInterpSetMode, GXAurora.h) ───────────────────────────────────────────────
+// Written while commands are decoded (the FIFO worker, or the caller's thread when draining); the mode and
+// the comparison are read and set by the caller only after a drain, so the two never run at once. The
+// comparison's numbers are also behind a lock (they may be asked for at any time).
+//
+// A "record" is one set of transforms sent to the GPU and every draw that used it (the draw that had it built and
+// the draws after it that share it or were merged into it). When a picture is whole (its display copy), every
+// record of it is paired with a record of the picture before and the decision "blend or not" is taken once, there
+// (interp_end_picture); a replay of the picture only looks the decision up.
+namespace {
+struct InterpRecord {
+  u64 first = 0;      // what the draw that had the transforms built is (the replay finds the record by it)
+  u64 identity = 0;   // what all the record's draws are (0: can't be told)
+  u64 loose = 0;      // the same without the vertex arrays' addresses (models whose arrays are double-buffered)
+  u64 id = 0;         // identity + which occurrence of it in the picture
+  u16 used = 0;       // the position matrices the record's draws really use (bit per slot)
+  u8 slot = 0;        // the position matrix current when it was built
+  bool perspective = false;
+  bool direct = false; // positions in the commands themselves (sprites, text, particles), not in a vertex array
+  bool unknown = false;
+  bool blend = false;  // drawn half way to `partner` in an in-between picture
+  bool hasVel = false; // found again in the picture before: `vel` is how far it moved since
+  s32 partner = -1;    // the same record in the picture before
+  Mat3x4<float> vel{};
+  InterpTransforms t;
+};
+// All the records of a picture that look the same to the decoder (one identity): how many, and whether they all had
+// the same transforms (then it doesn't matter which is paired with which).
+struct InterpKind {
+  u32 count = 0;
+  u64 transforms = 0;
+  bool allSame = true;
+};
+struct InterpPicture {
+  std::vector<InterpRecord> records;
+  absl::flat_hash_map<u64, u32> byId;    // identity + occurrence
+  absl::flat_hash_map<u64, u32> byLoose; // loose identity + occurrence
+  absl::flat_hash_map<u64, u32> byFirst; // first draw + occurrence
+  absl::flat_hash_map<u64, InterpKind> kinds; // by identity
+  absl::flat_hash_map<u64, InterpKind> looseKinds; // by loose identity
+  void clear() {
+    records.clear();
+    byId.clear();
+    byLoose.clear();
+    byFirst.clear();
+    kinds.clear();
+    looseKinds.clear();
+  }
+};
+InterpPicture s_interpPictures[3];
+InterpPicture* s_interpBuilding = &s_interpPictures[0];
+InterpPicture* s_interpCurrent = &s_interpPictures[1];
+InterpPicture* s_interpPrevious = &s_interpPictures[2];
+absl::flat_hash_map<u64, u32> s_interpOccurrences; // replay: first draw -> times seen
+AuroraInterpMode s_interpMode = AURORA_INTERP_OFF;
+float s_interpBlend = 1.f;
+u64 s_interpDraw = 0, s_interpDrawLoose = 0;
+bool s_interpDrawDirect = false;
+bool s_interpFresh = false; // the draw being decoded had the transforms built: the last record is its own
+std::atomic<u32> s_interpPending{0}; // draws decoded since the last display copy (RECORD)
+u32 s_interpBlended = 0, s_interpPlain = 0;         // in the replay going on
+u32 s_interpLastBlended = 0, s_interpLastPlain = 0; // in the replay before the last mode switch
+u32 s_interpSlipped = 0; // replayed records whose transforms were not the recorded ones (since the start)
+std::mutex s_interpInfoMutex;
+AuroraInterpInfo s_interpInfo{};
+
+inline const float* flat(const Mat3x4<float>& m) { return reinterpret_cast<const float*>(&m); }
+
+// Compares one record's transforms in two pictures: 0 the same, 1 changed, 2 changed too much to blend (more than
+// about 35 degrees of turn, or a move of more than a third of its distance from the camera: a cut or a teleport,
+// or two different objects that only look the same to the decoder). Only the matrices both really use count:
+// the other slots hold whatever an earlier draw left there.
+int interp_compare(const InterpRecord& a, const InterpRecord& b) {
+  int result = 0;
+  if (std::memcmp(&a.t.proj, &b.t.proj, sizeof a.t.proj) != 0) {
+    result = 1;
+    const float* p = reinterpret_cast<const float*>(&a.t.proj);
+    const float* q = reinterpret_cast<const float*>(&b.t.proj);
+    for (int i = 0; i < 16; ++i) {
+      if (std::fabs(p[i] - q[i]) > 0.25f * std::max(std::fabs(p[i]), std::fabs(q[i])) + 1e-3f) {
+        return 2;
+      }
+    }
+  }
+  const u16 used = a.used & b.used;
+  for (u32 slot = 0; slot < MaxPnMtx; ++slot) {
+    if ((used & (1u << slot)) == 0) {
+      continue;
+    }
+    const float* p = flat(a.t.pn[slot].pos);
+    const float* q = flat(b.t.pn[slot].pos);
+    if (std::memcmp(p, q, sizeof(Mat3x4<float>)) == 0) {
+      continue;
+    }
+    result = std::max(result, 1);
+    float turn = 0.f, size = 0.f, move = 0.f, distP = 0.f, distQ = 0.f;
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        const float d = p[r * 4 + c] - q[r * 4 + c];
+        turn += d * d;
+        size += q[r * 4 + c] * q[r * 4 + c];
+      }
+      const float d = p[r * 4 + 3] - q[r * 4 + 3];
+      move += d * d;
+      distP += p[r * 4 + 3] * p[r * 4 + 3];
+      distQ += q[r * 4 + 3] * q[r * 4 + 3];
+    }
+    const float reach = 0.35f * std::sqrt(std::max(distP, distQ)) + 1.f;
+    if (turn > 0.25f * size || move > reach * reach) {
+      return 2;
+    }
+  }
+  return result;
+}
+
+// Records of one identity are paired by their turn in the picture (first with first...). That is only safe when
+// both pictures have equally many of them, or when in each picture they all share one set of transforms:
+// otherwise one appeared or vanished and the turns no longer say which is which.
+bool interp_pairing_safe(const InterpPicture& previous, const InterpPicture& current, u64 identity) {
+  const auto a = previous.kinds.find(identity);
+  const auto b = current.kinds.find(identity);
+  if (a == previous.kinds.end() || b == current.kinds.end()) {
+    return false;
+  }
+  return a->second.count == b->second.count || (a->second.allSame && b->second.allSame);
+}
+
+// The picture's list is whole: which occurrence each record is, and the lists by identity.
+void interp_index(InterpPicture& pic) {
+  absl::flat_hash_map<u64, u32> seen;
+  for (u32 i = 0; i < pic.records.size(); ++i) {
+    InterpRecord& rec = pic.records[i];
+    if (rec.first != 0) {
+      pic.byFirst.try_emplace(xxh3_hash(seen[rec.first ^ 0x9E3779B97F4A7C15ull]++, rec.first), i);
+    }
+    if (rec.unknown || rec.identity == 0) {
+      rec.identity = 0;
+      continue;
+    }
+    rec.id = xxh3_hash(seen[rec.identity]++, rec.identity);
+    pic.byId.try_emplace(rec.id, i);
+    if (!rec.perspective) {
+      continue;
+    }
+    u64 transforms = xxh3_hash_s(&rec.t.proj, sizeof(rec.t.proj), rec.used);
+    for (u32 slot = 0; slot < MaxPnMtx; ++slot) {
+      if ((rec.used & (1u << slot)) != 0) {
+        transforms = xxh3_hash_s(&rec.t.pn[slot].pos, sizeof(rec.t.pn[slot].pos), transforms);
+      }
+    }
+    InterpKind& kind = pic.kinds[rec.identity];
+    if (kind.count++ == 0) {
+      kind.transforms = transforms;
+    } else if (kind.transforms != transforms) {
+      kind.allSame = false;
+    }
+    if (rec.loose != 0) {
+      InterpKind& loose = pic.looseKinds[rec.loose];
+      pic.byLoose.try_emplace(xxh3_hash(loose.count, rec.loose), i);
+      if (loose.count++ == 0) {
+        loose.transforms = transforms;
+      } else if (loose.transforms != transforms) {
+        loose.allSame = false;
+      }
+    }
+  }
+}
+
+// The same record in the picture before, or -1.
+s32 interp_partner(const InterpPicture& previous, const InterpPicture& current, const InterpRecord& rec,
+                   absl::flat_hash_map<u64, u32>& looseSeen) {
+  u32 looseTurn = 0;
+  if (rec.loose != 0) {
+    looseTurn = looseSeen[rec.loose]++;
+  }
+  if (previous.kinds.contains(rec.identity)) {
+    if (!interp_pairing_safe(previous, current, rec.identity)) {
+      return -1;
+    }
+    const auto it = previous.byId.find(rec.id);
+    return it == previous.byId.end() ? -1 : static_cast<s32>(it->second);
+  }
+  // Not there at all. A model whose vertex arrays live at another address in every other picture (double-buffered
+  // vertex data) looks new each time; so does a sprite whose content changed (a digit counting) and a particle
+  // whose corners the game computed anew. Then by the looser description (a model without its arrays' addresses;
+  // a sprite or particle by its vertex layout alone), by its turn among those: only while both pictures have
+  // equally many of them and the one found isn't something that is in this picture under its exact description,
+  // or while they all share one set of transforms anyway (particles drawn through the camera's matrix).
+  if (rec.loose == 0) {
+    return -1;
+  }
+  const auto a = previous.looseKinds.find(rec.loose);
+  const auto b = current.looseKinds.find(rec.loose);
+  if (a == previous.looseKinds.end() || b == current.looseKinds.end()) {
+    return -1;
+  }
+  if (a->second.allSame && b->second.allSame) {
+    const auto it = previous.byLoose.find(xxh3_hash(0u, rec.loose));
+    return it == previous.byLoose.end() ? -1 : static_cast<s32>(it->second);
+  }
+  if (a->second.count != b->second.count) {
+    return -1;
+  }
+  const auto it = previous.byLoose.find(xxh3_hash(looseTurn, rec.loose));
+  if (it == previous.byLoose.end() || current.kinds.contains(previous.records[it->second].identity)) {
+    return -1;
+  }
+  return static_cast<s32>(it->second);
+}
+} // namespace
+
+void interp_set_mode(AuroraInterpMode mode, float blend) noexcept {
+  if (mode == AURORA_INTERP_OFF || (mode == AURORA_INTERP_RECORD && s_interpMode == AURORA_INTERP_OFF)) {
+    for (auto& picture : s_interpPictures) {
+      picture.clear();
+    }
+    std::lock_guard lock{s_interpInfoMutex};
+    s_interpInfo = {};
+  }
+  s_interpMode = mode;
+  s_interpBlend = blend;
+  s_interpOccurrences.clear();
+  s_interpFresh = false;
+  s_interpLastBlended = s_interpBlended;
+  s_interpLastPlain = s_interpPlain;
+  s_interpBlended = s_interpPlain = 0;
+  if (mode == AURORA_INTERP_RECORD) {
+    s_interpBuilding->clear(); // (a picture is recorded from its first draw: switch at a picture's end)
+    s_interpPending.store(0, std::memory_order_relaxed);
+  }
+}
+
+bool interp_active() noexcept { return s_interpMode != AURORA_INTERP_OFF; }
+bool interp_recording() noexcept { return s_interpMode == AURORA_INTERP_RECORD; }
+
+void interp_set_draw(u64 identity, u64 loose, bool direct) noexcept {
+  s_interpDraw = identity;
+  s_interpDrawLoose = loose;
+  s_interpDrawDirect = direct;
+  s_interpFresh = false;
+  if (s_interpMode == AURORA_INTERP_RECORD) {
+    s_interpPending.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void interp_draw_done(u16 slots) noexcept {
+  if (s_interpMode != AURORA_INTERP_RECORD || s_interpBuilding->records.empty()) {
+    return;
+  }
+  InterpRecord& rec = s_interpBuilding->records.back();
+  if (s_interpFresh) { // the record is this draw's own
+    s_interpFresh = false;
+    rec.first = s_interpDraw;
+    rec.identity = s_interpDraw;
+    rec.loose = s_interpDrawLoose;
+    rec.direct = s_interpDrawDirect;
+    rec.unknown = s_interpDraw == 0;
+    rec.used = slots;
+    return;
+  }
+  // One more draw with the transforms of the draw before it.
+  if (s_interpDraw == 0) {
+    rec.unknown = true;
+  } else {
+    rec.identity = xxh3_hash(s_interpDraw, rec.identity);
+    rec.loose = xxh3_hash(s_interpDrawLoose, rec.loose);
+  }
+  rec.direct = rec.direct && s_interpDrawDirect;
+  rec.used |= slots;
+}
+
+const InterpTransforms* interp_for_uniform(float* blend) noexcept {
+  if (s_interpMode == AURORA_INTERP_OFF) {
+    return nullptr;
+  }
+  if (s_interpMode == AURORA_INTERP_RECORD) {
+    const auto& state = g_gxState;
+    auto& rec = s_interpBuilding->records.emplace_back();
+    rec.perspective = state.projType == GX_PERSPECTIVE;
+    rec.slot = static_cast<u8>(state.currentPnMtx % MaxPnMtx);
+    rec.used = static_cast<u16>(1u << rec.slot);
+    rec.unknown = true; // until interp_draw_done says what it is
+    rec.t.proj = state.proj;
+    rec.t.pn = state.pnMtx;
+    s_interpFresh = true;
+    return nullptr;
+  }
+  // REPLAY (of the current picture's commands): what was decided for this record when the picture was whole.
+  if (s_interpDraw == 0 || s_interpBlend >= 1.f) {
+    return nullptr;
+  }
+  const u32 turn = s_interpOccurrences[s_interpDraw]++;
+  const auto it = s_interpCurrent->byFirst.find(xxh3_hash(turn, s_interpDraw));
+  if (it == s_interpCurrent->byFirst.end()) {
+    return nullptr;
+  }
+  const InterpRecord& rec = s_interpCurrent->records[it->second];
+  if (!rec.perspective || g_gxState.projType != GX_PERSPECTIVE) {
+    return nullptr;
+  }
+  // The replay runs the picture's own commands, so the transforms being sent are the record's, bit for bit. If
+  // they are not, the turn counting slipped (a draw that shared its transforms the first time): nothing is blended.
+  // (Only the position matrices the record's draws use: the other slots, and the normal matrices of draws
+  // without normals, hold what earlier commands left there.)
+  bool same = std::memcmp(&rec.t.proj, &g_gxState.proj, sizeof rec.t.proj) == 0;
+  for (u32 slot = 0; same && slot < MaxPnMtx; ++slot) {
+    same = (rec.used & (1u << slot)) == 0 ||
+           std::memcmp(&rec.t.pn[slot].pos, &g_gxState.pnMtx[slot].pos, sizeof rec.t.pn[slot].pos) == 0;
+  }
+  if (!same) {
+    ++s_interpSlipped;
+    ++s_interpPlain;
+    return nullptr;
+  }
+  if (!rec.blend || rec.partner < 0 || static_cast<size_t>(rec.partner) >= s_interpPrevious->records.size()) {
+    ++s_interpPlain;
+    return nullptr;
+  }
+  ++s_interpBlended;
+  *blend = s_interpBlend;
+  return &s_interpPrevious->records[rec.partner].t;
+}
+
+void interp_end_picture() noexcept {
+  if (s_interpMode != AURORA_INTERP_RECORD) {
+    return;
+  }
+  InterpPicture& now = *s_interpBuilding;
+  const InterpPicture& before = *s_interpCurrent;
+  interp_index(now);
+  AuroraInterpInfo info{};
+  info.draws = static_cast<u32>(now.records.size());
+  absl::flat_hash_map<u64, u32> looseSeen;
+  u32 modelsFound = 0, modelsJumped = 0, blendable = 0;
+  for (InterpRecord& rec : now.records) {
+    if (!rec.perspective) {
+      continue;
+    }
+    ++info.perspective;
+    if (rec.identity == 0) {
+      ++info.unknown;
+      continue;
+    }
+    rec.partner = interp_partner(before, now, rec, looseSeen);
+    if (rec.partner < 0 || !before.records[rec.partner].perspective) {
+      rec.partner = -1;
+      ++info.fresh;
+      continue;
+    }
+    const InterpRecord& prev = before.records[rec.partner];
+    ++info.matched;
+    const int change = interp_compare(prev, rec);
+    if (!rec.direct) {
+      ++modelsFound;
+      if (change == 2) {
+        ++modelsJumped;
+      }
+    }
+    if (change == 2) {
+      ++info.jumped;
+      continue;
+    }
+    if (rec.direct) {
+      // Sprites, text and particles (positions in the commands, placed by their own matrix): many of them look
+      // the same to the decoder, and the game moves them in one step as well as smoothly (a cursor to the next
+      // row, two names changing places, a list scrolled). Half way only for a piece in steady motion: the same
+      // piece moved in the picture before too, about as far and the same way. A piece that starts, stops, turns
+      // round or is paired with another one fails that and is drawn where the game drew it.
+      const float* p = flat(prev.t.pn[rec.slot].pos);
+      const float* q = flat(rec.t.pn[rec.slot].pos);
+      const float* v = flat(prev.vel);
+      float* w = reinterpret_cast<float*>(&rec.vel);
+      float diff = 0.f, sizeNow = 0.f, sizeBefore = 0.f;
+      for (int i = 0; i < 12; ++i) {
+        w[i] = q[i] - p[i];
+        diff += (w[i] - v[i]) * (w[i] - v[i]);
+        sizeNow += w[i] * w[i];
+        sizeBefore += v[i] * v[i];
+      }
+      rec.hasVel = rec.slot == prev.slot;
+      // ... or one that moved very little (under a hundredth of its distance from the camera, about 6 pixels
+      // of a 640 wide screen for the menus' sprites, and hardly turned): even paired wrongly it stays within
+      // its own place.
+      float turn = 0.f, move = 0.f, dist = 0.f;
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          turn += w[r * 4 + c] * w[r * 4 + c];
+        }
+        move += w[r * 4 + 3] * w[r * 4 + 3];
+        dist += q[r * 4 + 3] * q[r * 4 + 3];
+      }
+      const bool little = rec.hasVel && move <= 1e-4f * dist && turn <= 1e-3f;
+      if (change == 1) {
+        ++info.moved;
+        if (little ||
+            (rec.hasVel && prev.hasVel && sizeBefore > 0.f && diff <= 0.36f * std::max(sizeNow, sizeBefore))) {
+          rec.blend = true;
+          ++info.sprites;
+        } else {
+          ++info.unsteady;
+        }
+      }
+    } else if (change == 1) {
+      ++info.moved;
+      rec.blend = true;
+    }
+    if (rec.blend) {
+      ++blendable;
+    }
+  }
+  // A cut: most of the models found again jumped (every model's transforms hold the camera, so a cut moves them
+  // all). One fast model among many is not a cut: it alone is drawn as it is; neither are new models appearing
+  // (a Pokemon sent out), however many. Without any model (a screen of sprites) the sprites' own rule decides.
+  const bool cut = modelsJumped * 2 > modelsFound;
+  info.usable = blendable > 0 && !cut;
+  std::swap(s_interpPrevious, s_interpCurrent); // previous <- current <- building
+  std::swap(s_interpCurrent, s_interpBuilding);
+  s_interpBuilding->clear();
+  s_interpOccurrences.clear();
+  s_interpFresh = false;
+  s_interpPending.store(0, std::memory_order_relaxed);
+  std::lock_guard lock{s_interpInfoMutex};
+  info.pictures = s_interpInfo.pictures + 1;
+  s_interpInfo = info;
+}
+
+void interp_info(AuroraInterpInfo* out) noexcept {
+  std::lock_guard lock{s_interpInfoMutex};
+  *out = s_interpInfo;
+  out->pending = s_interpPending.load(std::memory_order_relaxed);
+  out->slipped = s_interpSlipped;
+}
+
+void interp_replay_counts(u32* blended, u32* plain) noexcept {
+  *blended = s_interpLastBlended;
+  *plain = s_interpLastPlain;
+}
 } // namespace aurora::gx
+
+extern "C" void AuroraSetSkipDraws(int on) { aurora::gx::g_skipDraws.store(on != 0, std::memory_order_relaxed); }

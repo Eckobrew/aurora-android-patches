@@ -4,6 +4,7 @@
 #include "../dolphin/vi/vi_internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <optional>
@@ -16,6 +17,7 @@ AuroraWindowSize g_displaySize{};
 std::optional<State> g_applied;
 float g_scale = 0.f;
 bool g_aspectFit = false;
+std::atomic<float> g_wideAspect{0.f}; // AuroraSetWidescreen (read by the GX decoder too)
 
 uint32_t extent(double value) {
   return static_cast<uint32_t>(std::clamp(std::round(value), 1.0, static_cast<double>(UINT32_MAX)));
@@ -30,6 +32,18 @@ AuroraWindowSize display_size(uint32_t width, uint32_t height, float scale) {
       .native_fb_height = height,
       .scale = scale,
   };
+}
+
+// The GameCube's EFB holds up to 528 lines, also when the display shows only 480 (NTSC): games render
+// textures into the lines below the picture (XD's 512x512 battle shadow map). Those lines are never shown.
+constexpr uint32_t EfbMaxLines = 528;
+
+uint32_t texture_height(uint32_t visibleHeight, uint32_t baseHeight) {
+  if (baseHeight == 0 || baseHeight >= EfbMaxLines) {
+    return visibleHeight;
+  }
+  return static_cast<uint32_t>(
+      std::ceil(static_cast<double>(visibleHeight) * static_cast<double>(EfbMaxLines) / baseHeight));
 }
 
 } // namespace
@@ -52,6 +66,24 @@ AuroraWindowSize calculate_size(AuroraWindowSize size, uint32_t baseWidth, uint3
   }
   const double baseAspect = static_cast<double>(baseWidth) / baseHeight;
   const double nativeAspect = static_cast<double>(nativeWidth) / nativeHeight;
+
+  const float wideAspect = wide_aspect();
+  // Widescreen: the EFB gets the wide aspect (a fixed one, or the window's but never narrower than the
+  // logical picture), at the scale's height or fitted into the window; the present letterboxes it.
+  if (std::isfinite(wideAspect) && wideAspect != 0.f) {
+    const double aspect = wideAspect > 0.f ? static_cast<double>(wideAspect) : std::max(baseAspect, nativeAspect);
+    if (std::isfinite(frameBufferScale) && frameBufferScale > 0.f) {
+      size.fb_height = extent(baseHeight * static_cast<double>(frameBufferScale));
+      size.fb_width = extent(size.fb_height * aspect);
+    } else if (nativeAspect > aspect) {
+      size.fb_width = extent(nativeHeight * aspect);
+      size.fb_height = nativeHeight;
+    } else {
+      size.fb_width = nativeWidth;
+      size.fb_height = extent(nativeWidth / aspect);
+    }
+    return size;
+  }
 
   if (std::isfinite(frameBufferScale) && frameBufferScale > 0.f) {
     size.fb_width = extent(baseWidth * static_cast<double>(frameBufferScale));
@@ -117,6 +149,18 @@ bool set_aspect_fit(bool fit) {
   return true;
 }
 
+bool set_wide_aspect(float aspect) {
+  std::lock_guard lock{g_configMutex};
+  aspect = std::isfinite(aspect) ? aspect : 0.f;
+  if (g_wideAspect.load(std::memory_order_relaxed) == aspect) {
+    return false;
+  }
+  g_wideAspect.store(aspect, std::memory_order_release);
+  return true;
+}
+
+float wide_aspect() noexcept { return g_wideAspect.load(std::memory_order_acquire); }
+
 AuroraWindowSize resolve_size(AuroraWindowSize size) {
   const auto [baseWidth, baseHeight] = vi::configured_fb_size();
   std::lock_guard lock{g_configMutex};
@@ -180,7 +224,8 @@ State prepare_frame(bool commit) {
     size = calculate_size(size, baseWidth, baseHeight, g_scale, g_aspectFit);
   }
 
-  webgpu::resize_efb(size.fb_width, size.fb_height);
+  // The EFB textures get the hardware's hidden lines below the display: size.fb_height stays the displayed part.
+  webgpu::resize_efb(size.fb_width, texture_height(size.fb_height, baseHeight));
   auto state = capture_state();
   state.size = size;
   state.xfb = target;

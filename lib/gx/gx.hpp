@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <dolphin/gx.h>
 #include <aurora/math.hpp>
 
@@ -329,6 +330,15 @@ struct GXState {
     u32 width = 0;
     u32 height = 0;
     GXPixelFmt pixelFormat = GX_PF_RGB8_Z24;
+    // Widescreen (patch 0016): > 0 for a copy of the whole width, which holds the wide picture (logical 0..640 =
+    // the whole EFB width): the part of its width the centred 4:3 area takes (WideMap::projScale then).
+    float wideUvScale = 0.f;
+    // (patch 0078) What the copy's destination memory held when the copy was made: the stamp (mem_dirty.hpp) and a hash
+    // of 1 KB at the destination's first whole 256-byte block. The EFB copy never writes that memory (only the picture
+    // handle exists), so when the game gives the memory a new texture the copy must stop standing for it: live_copy().
+    const void* guardPtr = nullptr;
+    uint64_t guardStamp = 0;
+    uint64_t guardHash[2] = {0, 0};
 
     operator bool() const noexcept { return handle.operator bool(); }
   };
@@ -444,9 +454,50 @@ void set_viewport_policy(AuroraViewportPolicy policy) noexcept;
 void clear_static_texture_cache() noexcept;
 void clear_copy_texture_cache() noexcept;
 void evict_copy_texture(const void* dest) noexcept;
+// (patch 0078) The EFB copy that stands for a texture at `data`, or null: a copy whose destination memory was rewritten
+// with new contents after the copy was made (the game freed the buffer and put a model's texture there) is dropped.
+const GXState::CopyTextureRef* live_copy(const void* data) noexcept;
+// Called right after a copy was made: remembers the stamp and the contents of its destination (see CopyTextureRef).
+void guard_copy(GXState::CopyTextureRef& copy, const void* dest, u32 bytesAtLeast) noexcept;
 void evict_texture_object(u32 texObjId) noexcept;
 void evict_tlut_object(u32 tlutObjId) noexcept;
 Vec2<uint32_t> logical_fb_size() noexcept;
+// Widescreen (AuroraSetWidescreen): while the main EFB is wider than the logical picture, a viewport that
+// spans the whole logical width is stretched over the whole EFB and its projection's x row is scaled by
+// `projScale` (3D shows more at the sides; 2D keeps its proportions, centred). Everything narrower (a
+// sub-viewport, scissor edges inside the picture, a part of the EFB copied out) keeps its 4:3 place and size
+// inside the centred 4:3 area, so pictures drawn for copying come out as on the GameCube.
+struct WideMap {
+  bool on = false;
+  float logicalWidth = 0.f;
+  float targetWidth = 0.f;
+  float scaleX = 1.f; // target pixels per logical unit across the whole width
+  float scaleY = 1.f; // target pixels per logical unit in the 4:3 area (and vertically)
+  float projScale = 1.f;
+  // (The 4:3 area starts on a whole pixel, so copies of a part of it have exactly the size drawn.)
+  float map_x(float x) const noexcept {
+    return std::floor((targetWidth - logicalWidth * scaleY) * 0.5f) + x * scaleY;
+  }
+  // A full-width (stretched) viewport centres the 4:3 area exactly, which is half a pixel off a whole pixel when the picture's
+  // width and the 4:3 area's width differ by an odd number (1707 against 1280): two sprites that touch (the move menu's
+  // pieces) then leave a thin line. This moves such a draw's x (in clip units) to the whole pixel map_x() also uses.
+  float edge_shift_ndc() const noexcept {
+    const float offset = (targetWidth - logicalWidth * scaleY) * 0.5f;
+    return -(offset - std::floor(offset)) * 2.f / targetWidth;
+  }
+  bool full_width(float left, float width) const noexcept {
+    return left <= 0.5f && left + width >= logicalWidth - 0.5f;
+  }
+};
+WideMap wide_map() noexcept;
+// The x scale for the current draw's projection (1 unless widescreen is on and the viewport is full width).
+float wide_projection_scale() noexcept;
+// The matching x shift (clip units, times the clip w) for the same draws: 0 unless widescreen is on and the viewport is full width.
+float wide_projection_shift() noexcept;
+// Set by the command processor for each draw: an orthographic full-width draw covering the whole logical
+// width that is untextured or only samples EFB copies (fades, colour filters, a captured screen drawn back:
+// command_processor.cpp) is stretched over the wide EFB instead of kept 4:3 (wide_projection_scale is 1).
+extern bool g_wideStretchDraw;
 gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept;
 gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept;
 void set_logical_viewport(const gfx::Viewport& viewport) noexcept;
@@ -455,6 +506,15 @@ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept;
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept;
 void copy_tex(const void* dest, GXBool clear) noexcept;
 void copy_disp(GXBool clear) noexcept;
+// Widescreen, wide EFB copies (CopyTextureRef::wideUvScale, patch 0022):
+// - an orthographic full-width draw sampling one is stretched over the wide EFB (g_wideStretchDraw) whatever its
+//   shape: screen effects that draw the captured screen back in pieces, strips, moved, turned or zoomed (battle
+//   transitions, blurs) then put each piece where it came from on the wide picture;
+// - any other draw (kept 4:3: 3D, sub-viewports, other 2D) reads it as the GameCube's 4:3 copy: u -> offset +
+//   u * wide_copy_uv_scale (its centred 4:3 part; the offset follows in the shader from the texture's width, as
+//   WideMap::map_x). 0 = sampled as is (not a wide copy, a stretched draw, or widescreen off). Shader: texN_size_bias.w.
+bool wide_copy_stretch_draw() noexcept;
+float wide_copy_uv_scale(const void* data) noexcept;
 void clear_efb(const gfx::ClipRect& logicalRect, bool wholeTarget, bool clearColor, bool clearAlpha, bool clearDepth,
                GXColor color, u32 z) noexcept;
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept;
@@ -561,4 +621,37 @@ u8 comp_type_size(GXAttr attr, GXCompType type) noexcept;
 u8 comp_cnt_count(GXAttr attr, GXCompCnt cnt) noexcept;
 
 constexpr bool efb_has_alpha(GXPixelFmt format) noexcept { return format == GX_PF_RGBA6_Z24; }
+
+// Photo modes (AuroraSetViewOverride): another camera for perspective draws, 2D hidden.
+void set_view_override(const AuroraViewOverride* override) noexcept;
+float view_override_fov_y() noexcept;
+u32 view_override_projections(AuroraViewProjection* out, u32 max) noexcept;
+// The override for the current draw: its view matrix, or nullptr when it doesn't apply (off, orthographic,
+// a small viewport). Also notes the projection's field of view.
+const Mat3x4<float>* view_override_for_draw(float* zoom) noexcept;
+// Called for every draw while the override is on (notes its projection): whether it is 2D to hide.
+bool view_override_hides_draw() noexcept;
+// (patch 0066, testing only) AuroraSetSkipDraws(1): draws are read from the command stream and dropped, nothing is uploaded or drawn.
+extern std::atomic<bool> g_skipDraws;
+
+// In-between pictures (AuroraInterpSetMode, GXAurora.h).
+struct InterpTransforms {
+  Mat4x4<float> proj;
+  std::array<PnMtx, MaxPnMtx> pn;
+};
+void interp_set_mode(AuroraInterpMode mode, float blend) noexcept;
+bool interp_active() noexcept;
+bool interp_recording() noexcept;
+// What the draw being decoded is (0: unknown, never blended), the same more loosely (see command_processor.cpp)
+// and whether its positions are in the command (a sprite, glyph or particle); before its transforms are sent.
+void interp_set_draw(u64 identity, u64 loose, bool direct) noexcept;
+// ... and once it is drawn (on its own or merged into the draw before): the position matrices its vertices use.
+void interp_draw_done(u16 slots) noexcept;
+// A draw's transforms are being sent to the GPU. RECORD: noted (returns nullptr). REPLAY: the previous picture's
+// transforms for the same draw when it is to be blended (with `blend`: the weight of the current ones), else nullptr.
+const InterpTransforms* interp_for_uniform(float* blend) noexcept;
+// The display copy was decoded: the picture's list is whole.
+void interp_end_picture() noexcept;
+void interp_info(AuroraInterpInfo* out) noexcept;
+void interp_replay_counts(u32* blended, u32* plain) noexcept;
 } // namespace aurora::gx

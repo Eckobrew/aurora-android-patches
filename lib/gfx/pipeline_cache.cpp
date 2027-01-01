@@ -12,9 +12,14 @@
 #include "../sqlite_utils.hpp"
 #include "../webgpu/gpu.hpp"
 
+#include <aurora/gfx.h>
+#include <dolphin/gx/GXAurora.h>
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -91,6 +96,30 @@ static std::deque<PendingPipeline> g_pipelineQueue;
 static std::deque<PendingPipeline> g_backgroundPipelineQueue;
 static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
 static std::atomic_bool g_gpuCachePrunePending = false;
+// AuroraGetPipelineStats: draws skipped / waits for a pipeline (first-visit stalls).
+static std::atomic<uint64_t> g_skippedDraws{0};
+static std::atomic<uint64_t> g_pipelineWaits{0};
+static std::atomic<uint64_t> g_pipelineWaitMicros{0};
+static std::atomic<uint64_t> g_pipelineMaxWaitMicros{0};
+// (patch 0068) A draw never waits for ever for a shader: after the limit (AURORA_PIPELINE_WAIT_LIMIT_MS, default 8000)
+// the wait ends, the key is remembered as "given up" (its later draws do not wait again, they are skipped until it is
+// ready) and a line says so. g_workerBusySinceNs/g_workerBusyKey: the compile the pipeline thread is inside now.
+static std::atomic<int64_t> g_workerBusySinceNs{0};
+static std::atomic<uint64_t> g_workerBusyKey{0};
+static std::atomic<uint64_t> g_pipelineGiveUps{0};
+static absl::flat_hash_set<PipelineRef> g_gaveUpPipelines; // guarded by g_pipelineMutex
+static int64_t steady_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+static int64_t pipeline_wait_limit_ms() {
+  static const int64_t limit = [] {
+    const char* v = std::getenv("AURORA_PIPELINE_WAIT_LIMIT_MS");
+    const long n = v != nullptr ? std::atol(v) : 0;
+    return static_cast<int64_t>(n > 0 ? n : 8000);
+  }();
+  return limit;
+}
 
 static sqlite3* g_pipelineCacheDb = nullptr;
 static sqlite3_stmt* g_pipelineCacheLoadStmt = nullptr;
@@ -101,6 +130,11 @@ static std::condition_variable g_pipelineCacheWriterCv;
 static std::mutex g_pipelineCacheWriterMutex;
 static std::deque<PipelineCacheWrite> g_pipelineCacheWriteQueue;
 static bool g_pipelineCacheWriterStop = false;
+// Entries queued for the database and not committed yet (AuroraCacheWritesPending).
+static std::atomic<uint32_t> g_pipelineCacheWritesPending{0};
+// Several programs may share the cache file: a write waits this long for another program's write to end instead of
+// failing at once with "database is locked" (start-up and the writer thread; nothing that draws waits on it).
+constexpr int PipelineCacheBusyTimeoutMs = 5000;
 static int g_sdlVfsRegisterResult = SQLITE_ERROR;
 
 static SdlVfsSqliteFile* sdl_vfs_file(sqlite3_file* file) { return reinterpret_cast<SdlVfsSqliteFile*>(file); }
@@ -374,6 +408,7 @@ static void enqueue_pipeline_cache_write(PipelineCacheWrite write) {
   {
     std::lock_guard lock{g_pipelineCacheWriterMutex};
     g_pipelineCacheWriteQueue.emplace_back(std::move(write));
+    ++g_pipelineCacheWritesPending;
   }
   g_pipelineCacheWriterCv.notify_one();
 }
@@ -463,7 +498,11 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
   {
     std::scoped_lock guard{g_pipelineMutex};
     auto pipelineIt = g_pipelines.find(runtimeKey);
+    if (blocking && g_gaveUpPipelines.contains(runtimeKey) && pipelineIt == g_pipelines.end()) {
+      return runtimeKey; // (patch 0068) given up on earlier: this draw is skipped, no new wait
+    }
     if (pipelineIt != g_pipelines.end()) {
+      g_gaveUpPipelines.erase(runtimeKey);
       pipelineReady = true;
     } else if (g_pendingPipelines.contains(runtimeKey)) {
       if (blocking && !g_hasPipelineThread) {
@@ -519,8 +558,43 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
   }
 
   if (blocking && !pipelineReady) {
-    std::unique_lock lock{g_pipelineMutex};
-    g_pipelineReadyCv.wait(lock, [=] { return g_pipelines.contains(runtimeKey) || g_pipelineThreadEnd; });
+    const auto start = std::chrono::steady_clock::now();
+    {
+      std::unique_lock lock{g_pipelineMutex};
+      const int64_t limitNs = pipeline_wait_limit_ms() * 1000000;
+      auto nextReport = start + std::chrono::seconds{5};
+      while (!g_pipelineReadyCv.wait_for(lock, std::chrono::milliseconds{250},
+                                         [=] { return g_pipelines.contains(runtimeKey) || g_pipelineThreadEnd; })) {
+        const auto now = std::chrono::steady_clock::now();
+        const int64_t waitedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count();
+        const int64_t busySince = g_workerBusySinceNs.load();
+        const int64_t workerBusyNs = busySince != 0 ? steady_now_ns() - busySince : 0;
+        if (now >= nextReport) {
+          nextReport = now + std::chrono::seconds{5};
+          Log.warn("Waiting {:.0f} s for a pipeline ({:x}): {} queued, pipeline thread {} (compile {:x} for {:.0f} ms)",
+                   waitedNs / 1e9, runtimeKey, g_pipelineQueue.size() + g_backgroundPipelineQueue.size(),
+                   busySince != 0 ? "inside a compile" : "idle or asleep", g_workerBusyKey.load(),
+                   workerBusyNs / 1e6);
+        }
+        // Over the limit, or the thread has been stuck in one compile that long: stop waiting, skip this draw.
+        if (waitedNs >= limitNs || workerBusyNs >= limitNs) {
+          g_gaveUpPipelines.insert(runtimeKey);
+          ++g_pipelineGiveUps;
+          Log.warn("GAVE UP waiting for pipeline {:x} after {:.1f} s (pipeline thread {} for {:.0f} ms, {} queued): its "
+                   "draws are skipped until it is ready ({} given up so far)",
+                   runtimeKey, waitedNs / 1e9, busySince != 0 ? "in compile" : "not compiling", workerBusyNs / 1e6,
+                   g_pipelineQueue.size() + g_backgroundPipelineQueue.size(), g_pipelineGiveUps.load());
+          break;
+        }
+      }
+    }
+    const auto micros = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+    ++g_pipelineWaits;
+    g_pipelineWaitMicros += micros;
+    uint64_t max = g_pipelineMaxWaitMicros.load();
+    while (micros > max && !g_pipelineMaxWaitMicros.compare_exchange_weak(max, micros)) {
+    }
   }
   return runtimeKey;
 }
@@ -726,6 +800,7 @@ static bool prepare_pipeline_cache_db() {
     pipeline_cache_abort();
     return false;
   }
+  sqlite3_busy_timeout(g_pipelineCacheDb, PipelineCacheBusyTimeoutMs);
 
   ret = sqlite::exec(g_pipelineCacheDb, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
   if (ret != SQLITE_OK) {
@@ -916,6 +991,7 @@ static void pipeline_cache_writer() {
   tracy::SetThreadName("Pipeline cache writer thread");
 #endif
 
+  bool busyLogged = false;
   while (true) {
     std::deque<PipelineCacheWrite> batch;
     {
@@ -929,11 +1005,16 @@ static void pipeline_cache_writer() {
     }
 
     bool writeFailed = false;
+    bool busy = false;
     {
-      sqlite::Transaction tx(g_pipelineCacheDb, Log, true);
+      sqlite::Transaction tx(g_pipelineCacheDb, Log, true, true);
       if (!tx) {
-        Log.error("Failed to begin pipeline cache write transaction");
-        writeFailed = true;
+        if (tx.busy()) {
+          busy = true; // another program holds the database (after the busy timeout): keep the batch, try again
+        } else {
+          Log.error("Failed to begin pipeline cache write transaction");
+          writeFailed = true;
+        }
       } else {
         for (const auto& write : batch) {
           if (!write_pipeline_cache_record(write)) {
@@ -948,10 +1029,34 @@ static void pipeline_cache_writer() {
       }
     }
 
+    if (busy) {
+      std::unique_lock lock{g_pipelineCacheWriterMutex};
+      if (g_pipelineCacheWriterStop) {
+        Log.warn("Pipeline cache: {} new entries could not be stored (the database stayed busy: another program is "
+                 "using it)",
+                 batch.size() + g_pipelineCacheWriteQueue.size());
+        g_pipelineCacheWriteQueue.clear();
+        g_pipelineCacheWritesPending = 0;
+        return;
+      }
+      if (!busyLogged) {
+        busyLogged = true;
+        Log.warn("Pipeline cache: the database is busy (another program is using it); new entries wait in memory and "
+                 "are stored when it is free");
+      }
+      for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
+        g_pipelineCacheWriteQueue.emplace_front(std::move(*it));
+      }
+      g_pipelineCacheWriterCv.wait_for(lock, std::chrono::milliseconds(200), [] { return g_pipelineCacheWriterStop; });
+      continue;
+    }
+
     if (writeFailed) {
+      g_pipelineCacheWritesPending = 0;
       pipeline_cache_abort();
       return;
     }
+    g_pipelineCacheWritesPending -= static_cast<uint32_t>(batch.size());
   }
 }
 
@@ -981,7 +1086,22 @@ static void pipeline_worker() {
       pending = std::move(source.front());
       source.pop_front();
     }
+    g_workerBusyKey.store(pending.hash);
+    g_workerBusySinceNs.store(steady_now_ns());
+    const int64_t compileStartNs = steady_now_ns();
+    if (const char* hang = std::getenv("AURORA_TEST_COMPILE_HANG_MS")) { // test runs: the Nth compile (AFTER_N) never ends for MS
+      static int compiled = 0;
+      const char* after = std::getenv("AURORA_TEST_COMPILE_HANG_AFTER");
+      if (++compiled == (after != nullptr ? std::atoi(after) : 1)) {
+        Log.warn("TEST: this compile ({:x}) is held for {} ms", pending.hash, hang);
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::atol(hang)));
+      }
+    }
     auto result = pending.create();
+    g_workerBusySinceNs.store(0);
+    if (const int64_t tookMs = (steady_now_ns() - compileStartNs) / 1000000; tookMs >= 1000) {
+      Log.warn("Pipeline {:x} took {} ms to compile", pending.hash, tookMs); // (patch 0068) slow driver compiles
+    }
     const auto pipelineCount = result.pipeline_count();
     {
       std::lock_guard lock{g_pipelineMutex};
@@ -1094,7 +1214,21 @@ PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTarge
 }
 
 PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
-  remember_pipeline_config(ShaderType::GX, config, current_frame(), true);
+  // (patch 0041) A pipeline that is already known and already built (nearly every call): found with the two hashes
+  // the slow path below computes anyway, one lock and two lookups, without building the remembered copy of the config
+  // (remember_pipeline_config) or the callback that would create the pipeline (resolve_pipeline). Same result: the
+  // slow path does nothing more for such a config than return the same key.
+  const auto cacheKey = xxh3_hash(config, static_cast<HashType>(ShaderType::GX));
+  const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
+  const auto frame = current_frame();
+  {
+    std::lock_guard lock{g_pipelineMutex};
+    const auto known = g_knownPipelines.find(cacheKey);
+    if (known != g_knownPipelines.end() && known->second.firstFrameUsed <= frame && g_pipelines.contains(runtimeKey)) {
+      return runtimeKey;
+    }
+  }
+  remember_pipeline_config(ShaderType::GX, config, frame, true);
   return resolve_pipeline(ShaderType::GX, config, layout,
                           blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
 }
@@ -1210,4 +1344,29 @@ bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
   return true;
 }
 
+void note_skipped_draw() { ++g_skippedDraws; }
+
 } // namespace aurora::gfx
+
+void AuroraGetPipelineStats(AuroraPipelineStats* out) {
+  using namespace aurora::gfx;
+  if (out == nullptr) {
+    return;
+  }
+  *out = {};
+  out->skippedDraws = g_skippedDraws.load();
+  out->waits = g_pipelineWaits.load();
+  out->waitMicros = g_pipelineWaitMicros.load();
+  out->maxWaitMicros = g_pipelineMaxWaitMicros.load();
+  {
+    std::lock_guard lock{g_pipelineMutex};
+    out->knownPipelines = static_cast<uint32_t>(g_knownPipelines.size());
+  }
+  const AuroraStats* stats = aurora_get_stats();
+  out->queued = stats->queuedPipelines;
+  out->created = stats->createdPipelines;
+}
+
+u32 AuroraCacheWritesPending(void) {
+  return aurora::gfx::g_pipelineCacheWritesPending.load() + aurora::webgpu::cache_deferred_count();
+}

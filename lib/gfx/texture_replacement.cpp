@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -141,6 +142,11 @@ uint64_t s_replacementCacheBytes = 0;
 uint64_t s_nextRegistrationId = 1;
 uint64_t s_nextSequence = 1;
 uint32_t s_sourceEntryCount = 0;
+
+// set_source_observer: the observer (under its own lock, never held while it runs) and whether one is set.
+std::mutex s_observerMutex;
+SourceObserver s_observer;
+std::atomic<bool> s_observerSet{false};
 
 std::mutex s_jobMutex;
 std::condition_variable s_jobCv;
@@ -972,7 +978,7 @@ gfx::TextureHandle create_converted_texture_handle(const EntryLoadSnapshot& entr
       .dimension = wgpu::TextureDimension::e2D,
       .size = size,
       .format = replacement.format,
-      .mipLevelCount = replacement.mips,
+      .mipLevelCount = webgpu::g_singleLevelTextures ? 1u : replacement.mips, // (patch 0071)
       .sampleCount = 1,
   };
   auto texture = webgpu::g_device.CreateTexture(&textureDescriptor);
@@ -981,7 +987,7 @@ gfx::TextureHandle create_converted_texture_handle(const EntryLoadSnapshot& entr
       .label = viewLabel.c_str(),
       .format = replacement.format,
       .dimension = wgpu::TextureViewDimension::e2D,
-      .mipLevelCount = replacement.mips,
+      .mipLevelCount = webgpu::g_singleLevelTextures ? 1u : replacement.mips, // (patch 0071)
   };
   auto textureView = texture.CreateView(&textureViewDescriptor);
   auto handle = std::make_shared<gfx::TextureRef>(std::move(texture), std::move(textureView), wgpu::TextureView{}, size,
@@ -1579,6 +1585,15 @@ void clear_replacements() {
   wait_for_virtual_reads(waitStates);
 }
 
+void set_source_observer(SourceObserver observer) {
+  {
+    std::lock_guard lk(s_observerMutex);
+    s_observer = observer.wants != nullptr ? observer : SourceObserver{};
+    s_observerSet.store(observer.wants != nullptr, std::memory_order_release);
+  }
+  gx::clear_static_texture_cache(); // textures already in use are resolved again, so the observer sees them
+}
+
 ReplacementRegistration register_virtual_replacement(std::string_view path, VirtualFileSource source,
                                                      ReplacementOptions options) {
   if (source.read == nullptr) {
@@ -1835,9 +1850,50 @@ std::optional<ReplacementResult> find_pointer_replacement(const GXTexObj_& obj) 
   return find_replacement_for_key_locked(pointerKey);
 }
 
+// set_source_observer: ask the observer about this texture and, if it wants it, hand it the decoded picture.
+void notify_source_observer(const GXTexObj_& obj, const TextureSourceKey& sourceKey) noexcept {
+  if (!s_observerSet.load(std::memory_order_acquire)) {
+    return;
+  }
+  SourceObserver observer;
+  {
+    std::lock_guard lk(s_observerMutex);
+    observer = s_observer;
+  }
+  if (observer.wants == nullptr || (observer.decoded == nullptr && observer.decodedInfo == nullptr) || !observer.wants(observer.userData, sourceKey) ||
+      !obj.has_data()) {
+    return;
+  }
+  const ArrayRef texData{static_cast<const uint8_t*>(obj.data), UINT32_MAX};
+  gfx::ConvertedTexture pixels;
+  if (gx::is_palette_format(obj.format())) {
+    const GXTlutObj_* tlut = get_loaded_tlut(obj);
+    if (tlut == nullptr) {
+      return;
+    }
+    pixels = gfx::convert_texture_palette(obj.format(), obj.width(), obj.height(), 1, texData, tlut->format,
+                                          tlut->numEntries, tlut_bytes(*tlut));
+  } else {
+    pixels = gfx::convert_texture(obj.format(), obj.width(), obj.height(), 1, texData);
+  }
+  const uint64_t rgbaBytes = gfx::calc_texture_size(wgpu::TextureFormat::RGBA8Unorm, obj.width(), obj.height(), 1);
+  if (pixels.data.empty() || pixels.format != wgpu::TextureFormat::RGBA8Unorm || pixels.data.size() < rgbaBytes) {
+    return;
+  }
+  if (observer.decodedInfo != nullptr) {
+    // Dolphin names a mipmapped texture "tex1_WxH_m_...": its mipmap filter is not "none".
+    const GXTexFilter filter = obj.min_filter();
+    const bool mipmapped = filter != GX_NEAR && filter != GX_LINEAR;
+    observer.decodedInfo(observer.userData, sourceKey, pixels.data.data(), obj.width(), obj.height(), mipmapped);
+    return;
+  }
+  observer.decoded(observer.userData, sourceKey, pixels.data.data(), obj.width(), obj.height());
+}
+
 std::optional<ReplacementResult> find_source_replacement(const GXTexObj_& obj,
                                                          const TextureSourceKey& sourceKey) noexcept {
   ZoneScoped;
+  notify_source_observer(obj, sourceKey);
   std::lock_guard lk(s_registryMutex);
   if (s_sourceEntryCount == 0 && !g_config.allowTextureDumps) {
     return std::nullopt;
@@ -1846,6 +1902,9 @@ std::optional<ReplacementResult> find_source_replacement(const GXTexObj_& obj,
 }
 
 bool should_build_source_key() noexcept {
+  if (s_observerSet.load(std::memory_order_acquire)) {
+    return true;
+  }
   std::lock_guard lk(s_registryMutex);
   return s_sourceEntryCount != 0 || g_config.allowTextureDumps;
 }

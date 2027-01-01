@@ -32,5 +32,9 @@ AuroraWindowSize calculate_size(AuroraWindowSize size, uint32_t baseWidth, uint3
 void set_display_size(uint32_t width, uint32_t height, float scale);
 bool set_scale(float scale);
 bool set_aspect_fit(bool fit);
+// Widescreen (AuroraSetWidescreen): 0 = off, > 0 = the main EFB has this aspect, < 0 = the window's aspect
+// (at least the logical picture's).
+bool set_wide_aspect(float aspect);
+float wide_aspect() noexcept;
 
 } // namespace aurora::gfx::efb

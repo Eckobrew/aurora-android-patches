@@ -1,5 +1,6 @@
 #include <dolphin/arq.h>
 #include "../internal.hpp"
+#include "../gx/mem_dirty.hpp"
 #include "dolphin/os.h"
 
 static aurora::Module Log("aurora::ar");
@@ -99,6 +100,7 @@ void ARQPostRequest(ARQRequest* request, u32 owner, u32 type, u32 priority, uint
     u8* hostDst = (u8*)(uintptr_t)dest;
     if (aramSrc && hostDst) {
       memcpy(hostDst, aramSrc, length);
+      aurora::memdirty::mark(hostDst, length, aurora::memdirty::TagAram); // (patch 0064)
     }
   }
 

@@ -140,6 +140,7 @@ wgpu::RenderPipeline create_pipeline(const PipelineConfig& config, const RenderT
 
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, const wgpu::Extent3D& targetSize) {
   if (!bind_pipeline(data.pipeline, pass)) {
+    note_skipped_draw();
     return;
   }
 

@@ -45,6 +45,21 @@ struct Job;
 }
 
 namespace aurora::gfx {
+// (in-between pictures, AuroraGetFrameBufferUse) How full the frame being recorded is, 0..1.
+float frame_buffer_use() noexcept;
+// (patch 0062) Bytes of the frame's storage buffer (vertex arrays...) used so far, and whether `length` more bytes
+// (aligned as push_storage does) still fit in it. A frame's storage buffer has a fixed size: pushing past its end
+// used to abort the program.
+size_t storage_used() noexcept;
+size_t storage_capacity() noexcept;
+bool storage_has_room(size_t length) noexcept;
+// (patch 0067) True when a push_verts / push_indices / push_uniform / push_storage since the last call did not fit
+// in its frame buffer (nothing was written, the range it gave lies inside the buffer but is not the data): the
+// caller leaves the draw out. Cleared by the call.
+bool take_push_overflow() noexcept;
+// Hands the picture shown by the last display copy to the window now, as its own present (in-between pictures:
+// several pictures of one game picture leave in one frame). Without the overlay of the frame's own present.
+bool present_extra_picture();
 struct ColorPassDescriptor {
   const char* label = nullptr;
   wgpu::TextureView colorView;
@@ -122,6 +137,9 @@ void clear_rect(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth
                 float clearDepthValue);
 uint32_t align_uniform(uint32_t value);
 Vec2<uint32_t> get_render_target_size() noexcept;
+// The part of the render target that GX's logical frame buffer maps onto: for the EFB its displayed lines
+// (its texture also holds the hidden lines below them, efb.cpp), for an offscreen target all of it.
+Vec2<uint32_t> get_render_target_display_size() noexcept;
 void set_viewport(const Viewport& viewport) noexcept;
 void set_scissor(const ClipRect& scissor) noexcept;
 void push_debug_group(std::string label);
@@ -132,6 +150,7 @@ struct ReadbackCapture {
   bool offscreen = false;
   uint32_t width = 0;
   uint32_t height = 0;
+  uint32_t displayHeight = 0; // height without the EFB's hidden lines (get_render_target_display_size)
 };
 ReadbackCapture readback_capture() noexcept;
 bool push_readback_op(std::shared_ptr<readback::Job> job, bool efbSource);

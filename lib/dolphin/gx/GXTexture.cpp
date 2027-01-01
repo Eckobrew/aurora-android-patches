@@ -2,11 +2,22 @@
 #include "__gx.h"
 
 #include "../../gfx/texture.hpp"
+#include "../../gx/mem_dirty.hpp"
 #include "dolphin/gx/GXAurora.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <new>
 
 #include "tracy/Tracy.hpp"
+
+// Where the game's main memory is (dolphin/os); a weak reference, see lib/gx/regs.cpp.
+#if defined(_MSC_VER)
+extern void* MEM1Start;
+#else
+extern void* MEM1Start __attribute__((weak));
+#endif
 
 namespace {
 constexpr u8 GXTexMode0Ids[8] = {0x80, 0x81, 0x82, 0x83, 0xA0, 0xA1, 0xA2, 0xA3};
@@ -50,7 +61,11 @@ int __cntlzw(unsigned int val) {
 
 void init_texobj_common(GXTexObj_& obj, const void* data, u16 width, u16 height, u32 format, GXTexWrapMode wrapS,
                         GXTexWrapMode wrapT, GXBool mipmap) {
-  obj = {};
+  // Padding bytes too: `obj = {}` copied a temporary whose padding was whatever was on the stack, and texture
+  // objects often live in the game's memory, which then differed from run to run. (Built in place: the
+  // defaults are member stores, which leave the zeroed padding alone.)
+  std::memset(&obj, 0, sizeof(obj));
+  new (&obj) GXTexObj_();
   obj.mWidth = width;
   obj.mHeight = height;
   obj.mFormat = format;
@@ -76,6 +91,14 @@ void init_texobj_common(GXTexObj_& obj, const void* data, u16 width, u16 height,
   SET_REG_FIELD(0, obj.image0, 4, 20, format & 0xF);
 
   obj.data = data;
+  // The register form of the address too (physical address >> 5), as the GameCube SDK sets it, for games
+  // that copy texture objects' registers into their own command lists (read back in bp_tex).
+  if (&MEM1Start != nullptr && MEM1Start != nullptr) {
+    const uintptr_t offset = reinterpret_cast<uintptr_t>(data) - reinterpret_cast<uintptr_t>(MEM1Start);
+    if (offset < 0x1800000) {
+      SET_REG_FIELD(0, obj.image3, 21, 0, static_cast<u32>(offset >> 5));
+    }
+  }
 }
 
 void emit_loaded_texobj_metadata(const GXTexObj_& obj, GXTexMapID id) {
@@ -89,6 +112,17 @@ void emit_loaded_texobj_metadata(const GXTexObj_& obj, GXTexMapID id) {
   GX_WRITE_U8(static_cast<u8>(obj.has_mips()));
   GX_WRITE_U32(obj.texObjId);
   GX_WRITE_U32(obj.texDataVersion);
+}
+
+// The register form of a TLUT's address (physical address >> 5 in loadTlut0, BP 0x64), as the GameCube SDK
+// sets it, for games that copy TLUT objects' registers into their own command lists (read in bp_tlut_load).
+void set_tlut_address(GXTlutObj_& obj, const void* data) {
+  if (&MEM1Start != nullptr && MEM1Start != nullptr) {
+    const uintptr_t offset = reinterpret_cast<uintptr_t>(data) - reinterpret_cast<uintptr_t>(MEM1Start);
+    if (offset < 0x1800000) {
+      SET_REG_FIELD(0, obj.loadTlut0, 21, 0, static_cast<u32>(offset >> 5));
+    }
+  }
 }
 
 void emit_loaded_tlut_metadata(const GXTlutObj_& obj, u32 idx) {
@@ -317,12 +351,14 @@ void GXInitTlutObj(GXTlutObj* obj_, const void* data, GXTlutFmt format, u16 entr
 
   SET_REG_FIELD(0, obj->tlut, 2, 10, format);
   SET_REG_FIELD(0, obj->loadTlut0, 8, 24, 0x64);
+  set_tlut_address(*obj, data);
 }
 
 void GXInitTlutObjData(GXTlutObj* obj_, const void* data) {
   auto* obj = reinterpret_cast<GXTlutObj_*>(obj_);
   obj->data = data;
   ++obj->tlutDataVersion;
+  set_tlut_address(*obj, data);
 }
 
 void GXLoadTlut(const GXTlutObj* obj_, u32 idx) {
@@ -347,7 +383,12 @@ void GXInitTexCacheRegion(GXTexRegion* region, GXBool is_32b_mipmap, u32 tmem_ev
 // TODO GXInvalidateTexRegion
 
 void GXInvalidateTexAll() {
-  // no-op?
+  // (patch 0064) The data that changed was flushed by the game before this (DCStoreRange: marked); this call only empties the
+  // chip's own texture cache, which the port does not have. XD_TEX_DIRTY_TEXALL=1 (tests) also reads every remembered hash again.
+  static const bool markAll = std::getenv("XD_TEX_DIRTY_TEXALL") != nullptr;
+  if (markAll) {
+    aurora::memdirty::mark_all();
+  }
 }
 
 // TODO GXPreLoadEntireTexture

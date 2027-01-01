@@ -43,6 +43,8 @@
 namespace aurora::card {
 
 uint64_t getGCTime();
+// CARDSetTimeSource: the game's clock for getGCTime (null: the PC's clock).
+extern uint32_t (*g_timeSource)();
 
 /**
  * @brief calculateChecksum

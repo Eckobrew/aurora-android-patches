@@ -11,6 +11,7 @@
 #include "../card/DolphinCardPath.hpp"
 #include "../logging.hpp"
 #include "../card/CardGciFolder.hpp"
+#include "../card/Util.hpp"
 #include "../io.hpp"
 
 namespace {
@@ -290,6 +291,8 @@ void CARDSetBasePath(const char* path, const s32 chan) {
 }
 
 void CARDSetLoadType(CARDFileType type) { SelectedFileType = type; }
+
+void CARDSetTimeSource(u32 (*source)(void)) { aurora::card::g_timeSource = source; }
 
 void CARDInit(const char* game, const char* maker) {
   if (Initialized) {

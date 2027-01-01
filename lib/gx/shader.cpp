@@ -6,6 +6,7 @@
 #include "gx.hpp"
 #include "gx_fmt.hpp"
 #include "shader_info.hpp"
+#include "vertex_fetch_check.hpp"
 
 #include <dolphin/gx/GXEnum.h>
 
@@ -567,6 +568,11 @@ std::string vtx_attr(const ShaderConfig& config, GXAttr attr) {
     }
     if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) {
       return "vec4f(0.0, 0.0, 0.0, 0.0)"s;
+    }
+    if (attr >= GX_VA_TEX0 && attr <= GX_VA_TEX7) {
+      // A texgen reading a texture coordinate the vertex format doesn't send: the hardware reads (0, 0)
+      // (as Dolphin's vertex shader: coord (0, 0, 1, 1)). XD's particle display lists do this.
+      return "vec2f(0.0, 0.0)"s;
     }
     UNLIKELY FATAL("unmapped vtx attr {}", underlying(attr));
   }
@@ -1306,8 +1312,8 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
                     ind_scale(indStage.scaleS), ind_scale(indStage.scaleT), texMapId);
     fragmentFnPre += fmt::format(
         "\n    // Indirect stage {0}"
-        "\n    var t_IndTexCoord{0} = 255.0 * textureSampleBias(tex{1}, tex{1}_samp, {2}, "
-        "ubuf.tex{1}_size_bias.z).abg;",
+        "\n    var t_IndTexCoord{0} = 255.0 * textureSampleBias(tex{1}, tex{1}_samp, "
+        "wide_copy_uv({2}, ubuf.tex{1}_size_bias.w, tex{1}), ubuf.tex{1}_size_bias.z).abg;",
         i, texMapId, scaleExpr);
   }
   if (info.usedIndStages.any()) {
@@ -1485,9 +1491,10 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       // No indirect texturing
       uvIn = fmt::format("tex{0}_uv", underlying(stage.texCoordId));
     }
-    fragmentFnPre +=
-        fmt::format("\n    var sampled{0} = textureSampleBias(tex{1}, tex{1}_samp, {2}, ubuf.tex{1}_size_bias.z);", i,
-                    underlying(stage.texMapId), uvIn);
+    fragmentFnPre += fmt::format(
+        "\n    var sampled{0} = textureSampleBias(tex{1}, tex{1}_samp, wide_copy_uv({2}, ubuf.tex{1}_size_bias.w, "
+        "tex{1}), ubuf.tex{1}_size_bias.z);",
+        i, underlying(stage.texMapId), uvIn);
   }
   if (info.usesPTTexMtx.any()) {
     uniBufAttrs += fmt::format("\n    postmtx: array<mat3x4f, {}>,", MaxPTTexMtx);
@@ -1651,6 +1658,14 @@ fn bswap32(v: u32, le: bool) -> u32 {{
 
 fn bswap16(v: u32, le: bool) -> u32 {{
   return select(((v & 0xFFu) << 8u) | (v >> 8u), v, le);
+}}
+
+// Widescreen (gx.hpp wide_copy_uv_scale): a wide EFB copy read by a draw kept 4:3 is read as the GameCube's
+// 4:3 copy, its centred part (starting on a whole pixel, as WideMap::map_x). s == 0: the coordinates as is.
+fn wide_copy_uv(uv: vec2f, s: f32, tex: texture_2d<f32>) -> vec2f {{
+  let w = f32(textureDimensions(tex).x);
+  let x = floor((w - w * s) * 0.5) / w + uv.x * s;
+  return select(uv, vec2f(x, uv.y), s != 0.0);
 }}
 
 fn load_word(p: ptr<storage, array<u32>>, word_idx: u32) -> u32 {{
@@ -2010,6 +2025,11 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
                   vtxXfrAttrsPre, uniformPre, fragmentOutput, fragmentOutputType, fragmentReturn);
   if (dstAlphaMode == DstAlphaMode::DualSource) {
     shaderSource.insert(0, "enable dual_source_blending;\n");
+  }
+  // (patch 0074) A driver that reads the vertex arrays wrong through the pointer helpers: the same helpers, one copy
+  // per buffer (vertex_fetch_check.hpp; the start-up check decides).
+  if (const auto fetchMode = vertex_fetch::mode(); fetchMode != vertex_fetch::Mode::Pointer) {
+    shaderSource = vertex_fetch::apply(shaderSource, fetchMode);
   }
   if (EnableDebugPrints) {
     Log.info("Generated shader (hash {:x}): {}", hash, shaderSource);

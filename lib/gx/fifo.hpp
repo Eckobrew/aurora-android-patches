@@ -104,6 +104,10 @@ void begin_display_list(uint8_t* buf, uint32_t size);
 uint32_t end_display_list();
 bool in_display_list();
 
+// Photo modes (AuroraSetCommandTap): sees every processed chunk; chunks end at display copies.
+using CommandTap = void (*)(const void* data, uint32_t size, bool displayCopy);
+void set_command_tap(CommandTap tap) noexcept;
+
 // Ensure all buffered commands have been processed.
 void drain();
 

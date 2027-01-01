@@ -22,6 +22,7 @@
 #include <SDL3/SDL_video.h>
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_hints.h>
+#include <cstdlib>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_pixels.h>
 #include <tracy/Tracy.hpp>
@@ -454,6 +455,11 @@ void destroy_window() {
 }
 
 void show_window() {
+  // XD_WINDOW_HIDDEN=1 (the launcher's background runs: shader preparation, pictures): the window is created hidden
+  // and stays so, no window, no taskbar button, no focus change. The graphics device draws to it all the same.
+  if (const char* hidden = std::getenv("XD_WINDOW_HIDDEN"); hidden != nullptr && hidden[0] == '1') {
+    return;
+  }
   if (g_window != nullptr) {
     TRY_WARN(SDL_ShowWindow(g_window), "Failed to show window: {}", SDL_GetError());
   }
@@ -657,6 +663,10 @@ bool is_paused() noexcept {
   }
   const auto flags = SDL_GetWindowFlags(g_window);
   if ((flags & SDL_WINDOW_HIDDEN) != 0u) {
+    // XD_WINDOW_HIDDEN=1: hidden on purpose (see show_window); it still draws
+    if (const char* hidden = std::getenv("XD_WINDOW_HIDDEN"); hidden != nullptr && hidden[0] == '1') {
+      return false;
+    }
     return true;
   }
   // Wait until the window has received focus before respecting pauseOnFocusLost

@@ -98,6 +98,7 @@ bool g_initialFrame = false;
 bool g_gamepadInitialized = false;
 #ifdef AURORA_ENABLE_GX
 bool g_imguiFrame = false;
+imgui::DrawData g_heldOverlay;   // the last non-empty overlay while it is held
 
 void initialize_ui(const AuroraWindowSize& size) {
   if (gfx::xfb_target() == gfx::InvalidPresentTarget) {
@@ -302,6 +303,13 @@ void end_frame() noexcept {
   if (g_imguiFrame) {
     drawData = imgui::freeze();
     g_imguiFrame = false;
+    if (imgui::overlay_hold()) {
+      if (!imgui::is_empty(drawData)) {
+        g_heldOverlay = drawData;
+      } else {
+        drawData = g_heldOverlay;
+      }
+    }
   }
   const auto efb = gfx::efb::applied_state();
   wgpu::BindGroup rmlBindGroup;
@@ -361,6 +369,23 @@ void aurora_shutdown() { aurora::shutdown(); }
 const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
 void aurora_end_frame() { aurora::end_frame(); }
+void aurora_overlay_counts(uint32_t* all, uint32_t* withOverlay) {
+#ifdef AURORA_ENABLE_GX
+  aurora::gfx::present::overlay_counts(all, withOverlay);
+#else
+  *all = *withOverlay = 0;
+#endif
+}
+void aurora_hold_overlay(bool on) {
+#ifdef AURORA_ENABLE_GX
+  aurora::imgui::set_overlay_hold(on);
+  if (!on) {
+    aurora::g_heldOverlay = {};
+  }
+#else
+  (void)on;
+#endif
+}
 SDL_Window* aurora_get_window() { return aurora::window::get_sdl_window(); }
 AuroraWindowSize aurora_get_window_size() { return aurora::window::get_window_size(); }
 
@@ -417,6 +442,13 @@ void aurora_set_resampler(AuroraSampler sampler) {
   aurora::webgpu::set_resampler(sampler);
 #else
   (void)sampler;
+#endif
+}
+void aurora_set_post_aa(uint32_t mode) {
+#ifdef AURORA_ENABLE_GX
+  aurora::webgpu::set_post_aa(mode);
+#else
+  (void)mode;
 #endif
 }
 void aurora_set_timescale(float scale) { aurora::time::set_scale(scale); }

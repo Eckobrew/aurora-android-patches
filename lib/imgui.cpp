@@ -244,6 +244,16 @@ DrawData freeze() noexcept {
   return DrawData{std::move(frozen)};
 }
 
+namespace {
+bool g_overlayHold = false;
+} // namespace
+void set_overlay_hold(bool on) noexcept { g_overlayHold = on; }
+bool overlay_hold() noexcept { return g_overlayHold; }
+
+bool is_empty(const DrawData& drawData) noexcept {
+  return !drawData.m_impl || drawData.m_impl->drawData.CmdListsCount == 0;
+}
+
 void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexcept {
   ZoneScoped;
 

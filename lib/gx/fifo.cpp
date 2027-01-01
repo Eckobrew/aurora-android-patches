@@ -2,6 +2,7 @@
 
 #include "../thread.hpp"
 #include "command_processor.hpp"
+#include "gx_perf.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +37,7 @@ std::mutex sBufferMutex;
 std::atomic<uint32_t> sWorkerWake{0};
 thread::Thread sWorkerThread;
 std::atomic<DrawDoneCallback> sDrawDoneCallback{nullptr};
+std::atomic<CommandTap> sCommandTap{nullptr};
 
 void dispatch_draw_done() noexcept {
   if (const auto callback = sDrawDoneCallback.load(std::memory_order_acquire); callback != nullptr) {
@@ -59,7 +61,15 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
                     sStreamBase + detail::sBufferSize);
       const auto start = static_cast<uint32_t>(processed - sStreamBase);
       const auto size = static_cast<uint32_t>(target - processed);
+      const uint64_t perfT0 = perf::stats_on() ? perf::now_ns() : 0;
       result = process(detail::sBufferData + start, size);
+      if (perfT0 != 0) {
+        perf::g.processNs += perf::now_ns() - perfT0;
+        ++perf::g.batches;
+      }
+      if (const auto tap = sCommandTap.load(std::memory_order_acquire); tap != nullptr && result.bytesProcessed > 0) {
+        tap(detail::sBufferData + start, result.bytesProcessed, result.displayCopy || take_display_copy_flag());
+      }
     }
     AURORA_ASSERT(result.bytesProcessed > 0 && result.bytesProcessed <= target - processed,
                   "FIFO processor made invalid progress: processed {} of {} remaining bytes", result.bytesProcessed,
@@ -191,6 +201,10 @@ DrawDoneCallback set_draw_done_callback(DrawDoneCallback callback) noexcept {
   return sDrawDoneCallback.exchange(callback, std::memory_order_acq_rel);
 }
 
+void set_command_tap(CommandTap tap) noexcept { sCommandTap.store(tap, std::memory_order_release); }
+
+bool has_command_tap() noexcept { return sCommandTap.load(std::memory_order_relaxed) != nullptr; }
+
 void finish_draw() noexcept {
   if (!sFrameActive || sProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
     return;
@@ -247,6 +261,7 @@ void drain() {
     process_to(target, std::memory_order_relaxed);
     break;
   case ProcessingMode::Thread: {
+    const uint64_t drainT0 = perf::stats_on() ? perf::now_ns() : 0;
     sPublished.store(target, std::memory_order_release);
     wake_worker();
 
@@ -256,6 +271,10 @@ void drain() {
         sProcessed.wait(processed, std::memory_order_acquire);
         processed = sProcessed.load(std::memory_order_acquire);
       } while (processed < target);
+    }
+    if (drainT0 != 0) {
+      perf::g.drainNs += perf::now_ns() - drainT0;
+      ++perf::g.drainCalls;
     }
     break;
   }

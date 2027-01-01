@@ -13,6 +13,48 @@ constexpr Module Log{"aurora::gx"};
 
 bool is_alpha_bump_channel(GXChannelID id) { return id == GX_ALPHA_BUMP || id == GX_ALPHA_BUMPN; }
 
+// In-between pictures: a * (1 - t) + b * t, element by element.
+template <typename M>
+M interp_mix(const M& a, const M& b, float t) {
+  M out;
+  const float* p = reinterpret_cast<const float*>(&a);
+  const float* q = reinterpret_cast<const float*>(&b);
+  float* o = reinterpret_cast<float*>(&out);
+  for (size_t i = 0; i < sizeof(M) / sizeof(float); ++i) {
+    o[i] = p[i] + (q[i] - p[i]) * t;
+  }
+  return out;
+}
+
+// Photo modes: view (3x4, affine) * m (3x4). Without `translate` only view's rotation (normal matrices).
+Mat3x4<float> view_mul(const Mat3x4<float>& view, const Mat3x4<float>& m, bool translate) {
+  const Vec4<float>* v[3] = {&view.m0, &view.m1, &view.m2};
+  const Vec4<float>* r[3] = {&m.m0, &m.m1, &m.m2};
+  Mat3x4<float> out;
+  Vec4<float>* o[3] = {&out.m0, &out.m1, &out.m2};
+  for (int i = 0; i < 3; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      float s = (*v[i])[0] * (*r[0])[j] + (*v[i])[1] * (*r[1])[j] + (*v[i])[2] * (*r[2])[j];
+      if (j == 3 && translate) {
+        s += (*v[i])[3];
+      }
+      (*o[i])[j] = s;
+    }
+  }
+  return out;
+}
+
+// Photo modes: a light (view space) as seen from the new camera: its position moved, its direction turned.
+Light view_light(const Mat3x4<float>& view, Light light) {
+  const Vec4<float>* v[3] = {&view.m0, &view.m1, &view.m2};
+  const Vec4<float> p = light.pos, d = light.dir;
+  for (int i = 0; i < 3; ++i) {
+    light.pos[i] = (*v[i])[0] * p[0] + (*v[i])[1] * p[1] + (*v[i])[2] * p[2] + (*v[i])[3];
+    light.dir[i] = (*v[i])[0] * d[0] + (*v[i])[1] * d[1] + (*v[i])[2] * d[2];
+  }
+  return light;
+}
+
 Light normalize_light_dir(Light light) {
   const double x = light.dir[0];
   const double y = light.dir[1];
@@ -37,7 +79,8 @@ Vec4<float> texture_size_bias(const gfx::TextureBind& tex) {
     const float replacementScale = static_cast<float>(tex.ref->size.width) / std::max(width, 1.f);
     vpBias = std::log2(viewportScale / std::max(replacementScale, 0.001f));
   }
-  return {width, height, tex.texObj.lod_bias() + vpBias, 0.0f};
+  // w: widescreen, a wide EFB copy sampled by a draw kept 4:3 (gx.hpp wide_copy_uv_scale; 0 = as is).
+  return {width, height, tex.texObj.lod_bias() + vpBias, wide_copy_uv_scale(tex.texObj.data)};
 }
 
 void color_arg_reg_info(GXTevColorArg arg, const TevStage& stage, ShaderInfo& info) {
@@ -488,16 +531,38 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
       buf.append<u32>(line_texcoord_mask());
     }
   }
+  // In-between pictures (AuroraInterpSetMode): the draw's transforms noted, or blended with the previous picture's.
+  float interpBlend = 1.f;
+  const InterpTransforms* interp = interp_for_uniform(&interpBlend);
   auto proj = g_gxState.proj;
+  if (interp != nullptr) {
+    proj = interp_mix(interp->proj, proj, interpBlend);
+  }
+  // Widescreen: a full-width viewport's x row is scaled (gx.hpp, WideMap). 1 when off.
+  if (const float wideScale = wide_projection_scale(); wideScale != 1.f) {
+    proj.m0 = proj.m0 * Vec4{wideScale, wideScale, wideScale, wideScale};
+    if (const float shift = wide_projection_shift(); shift != 0.f) {
+      proj.m0 = proj.m0 + proj.m3 * Vec4{shift, shift, shift, shift}; // (x' = x + shift * w)
+    }
+  }
   if constexpr (UseReversedZ) {
     proj.m2 = proj.m2 * Vec4{-1.f, -1.f, -1.f, -1.f};
   } else {
     proj.m2 = proj.m2 + proj.m3;
   }
+  // Photo modes (AuroraSetViewOverride): another camera; the field of view scaled by zoom.
+  float zoom = 1.f;
+  const Mat3x4<float>* view = view_override_for_draw(&zoom);
+  if (view != nullptr) {
+    proj.m0[0] *= zoom;
+    proj.m1[1] *= zoom;
+  }
   buf.append(proj);
 
   for (int i = 0; i < MaxPnMtx; i++) {
-    buf.append(g_gxState.pnMtx[i].pos);
+    const Mat3x4<float> pos =
+        interp != nullptr ? interp_mix(interp->pn[i].pos, g_gxState.pnMtx[i].pos, interpBlend) : g_gxState.pnMtx[i].pos;
+    buf.append(view != nullptr ? view_mul(*view, pos, true) : pos);
   }
 
   for (int i = 0; i < MaxTexMtx; i++) {
@@ -505,7 +570,9 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
 
   for (int i = 0; i < MaxPnMtx; i++) {
-    buf.append(g_gxState.pnMtx[i].nrm);
+    const Mat3x4<float> nrm =
+        interp != nullptr ? interp_mix(interp->pn[i].nrm, g_gxState.pnMtx[i].nrm, interpBlend) : g_gxState.pnMtx[i].nrm;
+    buf.append(view != nullptr ? view_mul(*view, nrm, false) : nrm);
   }
 
   for (int i = 0; i < info.loadsTevReg.size(); ++i) {
@@ -517,7 +584,7 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     // Lights
     static_assert(sizeof(g_gxState.lights) == 80 * GX::MaxLights);
     for (const auto& light : g_gxState.lights) {
-      buf.append(normalize_light_dir(light));
+      buf.append(normalize_light_dir(view != nullptr ? view_light(*view, light) : light));
     }
     // Light state for all channels
     for (int i = 0; i < 4; ++i) {

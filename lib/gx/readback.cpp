@@ -134,10 +134,29 @@ GXBool capture_copies(AuroraReadbackStream stream, const AuroraReadbackCopySrc* 
   return GX_TRUE;
 }
 
-GXBool get(AuroraReadbackStream stream, AuroraReadbackDest* dests, u32 count) {
-  if (!supported()) {
-    return undelivered(dests, count);
+GXBool capture_color_in_stream(AuroraReadbackStream stream, u64 key) {
+  if (!valid_stream(stream)) {
+    return reject("invalid capture arguments");
   }
+  write_header(GX_AURORA_READBACK_CAPTURE_COLOR, stream, 1);
+  fifo::write_u64(key);
+  return GX_TRUE;
+}
+
+void handle_capture_color(ByteReader& reader) {
+  const auto header = read_header(reader);
+  const auto key = reader.read<u64>();
+  if (!gfx::readback::capture_color_at(header.stream, header.sequence, key)) {
+    fail("colour capture: no colour target here");
+  }
+}
+
+GXBool get(AuroraReadbackStream stream, AuroraReadbackDest* dests, u32 count) {
+  // (port patch 0075) No supported() gate here: that flag only says whether the compute-shader captures (EFB peeks,
+  // texture copies) can be made, and those are refused at capture time when it is off. Colour captures
+  // (capture_color: a plain copy of the resolved picture) work with MSAA too; with the gate their packets arrived
+  // but were never handed out, so with anti-aliasing on every save picture / Linux and Android F10 picture /
+  // photo-mode picture came back empty.
   if (!valid_stream(stream) || dests == nullptr || count == 0 ||
       std::any_of(dests, dests + count, [](const auto& d) { return d.dest == nullptr; })) {
     Log.warn("invalid read arguments");
@@ -222,7 +241,7 @@ void handle_capture_peeks(ByteReader& reader) {
       .totalWords = header.count,
       .scaleNumX = native ? 1 : capture.width,
       .scaleDenX = native ? 1 : logical.x,
-      .scaleNumY = native ? 1 : capture.height,
+      .scaleNumY = native ? 1 : capture.displayHeight,
       .scaleDenY = native ? 1 : logical.y,
       .targetWidth = capture.width,
       .targetHeight = capture.height,

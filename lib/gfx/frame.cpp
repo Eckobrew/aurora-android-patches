@@ -1,5 +1,6 @@
 #include "frame.hpp"
 
+#include "device_watch.hpp"
 #include "pipeline_cache.hpp"
 #include "readback/readback.hpp"
 #include "recording.hpp"
@@ -53,7 +54,34 @@ uint32_t g_frameIndex = UINT32_MAX;
 
 std::array<FramePacket, FrameSlotCount> g_framePackets;
 uint64_t g_nextFrameId = 1;
+
+// Finished frame packets (their textures, views, bind groups...) are handed back to the thread that records
+// frames and freed there, at its next end_frame, instead of on the render worker: freeing GPU objects on the
+// worker while the GX command processor creates others crashed inside Dawn, even with implicit device
+// synchronization (bind group creation reading freed descriptor memory).
+std::mutex g_retiredMutex;
+std::vector<FramePacket> g_retiredPackets;
+
+void retire_packet(FramePacket& packet) {
+  FramePacket dead = std::exchange(packet, {});
+  std::lock_guard lock{g_retiredMutex};
+  g_retiredPackets.push_back(std::move(dead));
+}
+
+void free_retired() {
+  std::vector<FramePacket> dead;
+  {
+    std::lock_guard lock{g_retiredMutex};
+    dead.swap(g_retiredPackets);
+  }
+  dead.clear();
+  render_worker::free_retired();
+}
 render_worker::FrameSlotPool g_frameSlots{FrameSlotCount};
+bool g_slotHoldStarted = false; // the first frame took one slot out of use (see aurora_set_frame_slots)
+bool g_slotHeld = false;
+size_t g_heldSlot = 0;
+bool g_wantThreeSlots = false;
 render_worker::FrameSlotPool g_stagingSlots{StagingBufferCount};
 
 struct RuntimeDrawType {
@@ -181,6 +209,54 @@ void wait_for_gpu_progress(std::chrono::nanoseconds sleepDuration) {
   }
   std::this_thread::sleep_for(sleepDuration);
 }
+
+const char* map_state_name(BufferMapState state) {
+  switch (state) {
+  case BufferMapState::Unmapped:
+    return "unmapped";
+  case BufferMapState::Mapping:
+    return "mapping";
+  case BufferMapState::Mapped:
+    return "mapped";
+  }
+  return "?";
+}
+
+// A wait for the render worker or the GPU (a frame slot, a staging buffer) that takes seconds is never normal.
+// From 1 s on, the device is checked (without Dawn's lock: device_watch), and a lost one ends the program with
+// the same "Device lost" error as Dawn's own callback, instead of a wait that would never end; every 5 s the
+// wait says what everything is doing.
+struct SlowWait {
+  const char* what;
+  PresentClock::time_point start = PresentClock::now();
+  PresentClock::time_point nextDeviceCheck = start + std::chrono::seconds{1};
+  PresentClock::time_point nextReport = start + std::chrono::seconds{5};
+  device_watch::Watch device;
+
+  void check() {
+    const auto now = PresentClock::now();
+    if (now < nextDeviceCheck) {
+      return;
+    }
+    nextDeviceCheck = now + std::chrono::milliseconds{250};
+    device.check(what, std::chrono::duration<double>(now - start).count());
+    if (now < nextReport) {
+      return;
+    }
+    nextReport = now + std::chrono::seconds{5};
+    const auto worker = render_worker::state();
+    std::string staging;
+    for (size_t i = 0; i < StagingBufferCount; ++i) {
+      staging += fmt::format("{}{}", i ? "," : "", map_state_name(g_mappingStates[i].load(std::memory_order_acquire)));
+    }
+    Log.warn("Waiting {:.0f} s for {}: frame slots free {}/{}, staging free {}/{} ({}); render worker: {} for "
+             "{:.0f} ms (frame {}), {} pending, {} queued, {} done; process-events request {}",
+             std::chrono::duration<double>(now - start).count(), what, g_frameSlots.free_count(), FrameSlotCount,
+             g_stagingSlots.free_count(), StagingBufferCount, staging, render_worker::item_type_name(worker.itemType),
+             worker.busyMs, worker.frameId, worker.pending, worker.queued, worker.finished,
+             g_processEventsQueued.load(std::memory_order_acquire) ? "queued" : "none");
+  }
+};
 
 void pace_frame_start() {
   ZoneScopedN("Frame start pacing");
@@ -564,6 +640,7 @@ void shutdown() {
   for (auto& packet : g_framePackets) {
     packet = {};
   }
+  free_retired();
   shutdown_recording();
   present::shutdown();
   efb::shutdown();
@@ -582,6 +659,7 @@ void shutdown() {
 bool wait_for_staging_buffer(size_t slot) {
   ZoneScopedN("Wait for buffer map");
   map_staging_buffer(slot);
+  SlowWait slow{"a staging buffer to be mapped"};
   while (true) {
     const auto mappingState = g_mappingStates[slot].load(std::memory_order_acquire);
     if (mappingState == BufferMapState::Mapped) {
@@ -591,12 +669,14 @@ bool wait_for_staging_buffer(size_t slot) {
       return false;
     }
     wait_for_gpu_progress(std::chrono::milliseconds{1});
+    slow.check();
   }
 }
 
 size_t acquire_frame_slot() {
   ZoneScopedN("Acquire frame slot");
   const auto waitStart = PresentClock::now();
+  SlowWait slow{"a frame slot (the render worker finishing a frame)"};
   while (true) {
     if (const auto slot = g_frameSlots.try_acquire()) {
       const auto waitDuration = PresentClock::now() - waitStart;
@@ -605,11 +685,13 @@ size_t acquire_frame_slot() {
       return *slot;
     }
     wait_for_gpu_progress(std::chrono::microseconds{100});
+    slow.check();
   }
 }
 
 std::optional<size_t> acquire_mapped_staging_buffer() {
   ZoneScopedN("Acquire mapped staging buffer");
+  SlowWait slow{"a free staging buffer"};
   while (true) {
     if (auto slot = g_stagingSlots.try_acquire()) {
       if (wait_for_staging_buffer(*slot)) {
@@ -619,11 +701,25 @@ std::optional<size_t> acquire_mapped_staging_buffer() {
       return std::nullopt;
     }
     wait_for_gpu_progress(std::chrono::microseconds{100});
+    slow.check();
   }
 }
 
 bool begin_frame() {
   ZoneScoped;
+  if (!g_slotHoldStarted) {
+    g_slotHoldStarted = true;
+    if (!g_wantThreeSlots) {
+      if (const auto slot = g_frameSlots.try_acquire()) {
+        g_heldSlot = *slot;
+        g_slotHeld = true;
+      }
+    }
+  }
+  if (g_wantThreeSlots && g_slotHeld) {
+    g_slotHeld = false;
+    g_frameSlots.release(g_heldSlot);
+  }
   // pace_frame_start();
   const size_t frameSlot = acquire_frame_slot();
   const auto stagingSlot = acquire_mapped_staging_buffer();
@@ -669,9 +765,14 @@ bool begin_frame() {
 
 void end_frame(EndFrameCallback callback) {
   ZoneScoped;
+  // The GX command processor is idle here (aurora::end_frame drained it), so GPU objects the render worker
+  // is done with are freed while nothing else creates any (see g_retiredPackets).
+  free_retired();
+  expire_cached_bind_groups();
   if (g_cpuFrameStart.time_since_epoch().count() != 0) {
     const auto cpuFrameTime = PresentClock::now() - g_cpuFrameStart;
     update_ema(g_cpuFrameTimeNs, duration_ns(cpuFrameTime));
+    webgpu::gpu_prof::cpu_sample(0, duration_ns(cpuFrameTime)); // (patch 0028)
     const double cpuFrameTimeMs = std::chrono::duration<double, std::milli>{cpuFrameTime}.count();
     TracyPlot("aurora: cpuFrameTimeMs", cpuFrameTimeMs);
   }
@@ -684,6 +785,7 @@ void end_frame(EndFrameCallback callback) {
 
   const size_t stagingSlot = frame.stagingBuffer;
   render_worker::enqueue_end_frame(frameId, [frameSlot, stagingSlot, callback = std::move(callback)]() mutable {
+    webgpu::gpu_prof::worker_begin(); // (patch 0028: encode + submit time, up to gpu_prof::frame_end)
     auto& packet = g_framePackets[frameSlot];
     g_stagingBuffers[stagingSlot].Unmap();
     g_mappingStates[stagingSlot].store(BufferMapState::Unmapped, std::memory_order_release);
@@ -705,9 +807,8 @@ void end_frame(EndFrameCallback callback) {
     }
     webgpu::gpu_prof::frame_end();
     webgpu::gpu_prof::after_submit();
-    packet = {};
+    retire_packet(packet); // freed by the recording thread (free_retired)
     g_frameSlots.release(frameSlot);
-    expire_cached_bind_groups();
     map_staging_buffer(stagingSlot, true);
     process_events();
   });
@@ -715,11 +816,33 @@ void end_frame(EndFrameCallback callback) {
 
 uint32_t current_frame() noexcept { return g_frameIndex; }
 
+void set_frame_slots(uint32_t count) noexcept {
+  // Called by the game thread between frames. Three slots: the extra one is let go at the next begin_frame; two: the
+  // extra one is taken out of use again (waits until it is free).
+  g_wantThreeSlots = count >= 3;
+  if (!g_wantThreeSlots && g_slotHoldStarted && !g_slotHeld) {
+    g_slotHeld = true;
+    g_heldSlot = g_frameSlots.acquire();
+  }
+}
+
 void gpu_synchronize() { render_worker::synchronize(); }
 
 void synchronize() { render_worker::synchronize(); }
 
+std::atomic<void (*)(void)> g_beforePresentHook{nullptr}; // aurora_set_present_hooks
+std::atomic<void (*)(void)> g_afterPresentHook{nullptr};
+
+void before_present() noexcept {
+  if (const auto hook = g_beforePresentHook.load(std::memory_order_acquire)) {
+    hook();
+  }
+}
+
 void after_present() noexcept {
+  if (const auto hook = g_afterPresentHook.load(std::memory_order_acquire)) {
+    hook();
+  }
   const auto now = PresentClock::now();
   const int64_t nowNs = timestamp_ns(now);
   const int64_t previousPresentNs = g_lastPresentNs.exchange(nowNs, std::memory_order_acq_rel);
@@ -749,5 +872,10 @@ float calculate_fps() noexcept {
 }
 } // namespace aurora::gfx
 
+void aurora_set_frame_slots(uint32_t count) { aurora::gfx::set_frame_slots(count); }
 const AuroraStats* aurora_get_stats() { return &aurora::gfx::detail::resources().stats; }
 float aurora_get_fps() { return aurora::gfx::calculate_fps(); }
+void aurora_set_present_hooks(void (*before)(void), void (*after)(void)) {
+  aurora::gfx::g_beforePresentHook.store(before, std::memory_order_release);
+  aurora::gfx::g_afterPresentHook.store(after, std::memory_order_release);
+}

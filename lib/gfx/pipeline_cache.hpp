@@ -42,5 +42,7 @@ PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTarge
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config);
 
 bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline);
+// A draw left out because its pipeline wasn't compiled yet (AuroraGetPipelineStats).
+void note_skipped_draw();
 
 } // namespace aurora::gfx
