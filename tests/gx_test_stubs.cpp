@@ -58,6 +58,12 @@ bool g_dualSourceBlendingSupported = false;
 namespace aurora::gx {
 GXState g_gxState{};
 void set_viewport_policy(AuroraViewportPolicy policy) noexcept {}
+void remap_viewport() noexcept {
+  set_render_viewport(map_logical_viewport(g_gxState.logicalViewport));
+  set_render_scissor(map_logical_scissor(g_gxState.logicalScissor));
+}
+void set_widescreen(bool) noexcept {}
+gfx::ClipRect map_logical_rect_stretched(const gfx::ClipRect& rect) noexcept { return rect; }
 } // namespace aurora::gx
 
 namespace aurora::vi {
@@ -131,6 +137,7 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 
 // --- Buffer push stubs ---
 namespace aurora::gfx {
+bool frame_overflowed() noexcept { return false; }
 Range push_verts(const uint8_t* data, size_t length, size_t alignment) { return {}; }
 Range push_indices(const uint8_t* data, size_t length, size_t alignment) { return {}; }
 namespace testing {
